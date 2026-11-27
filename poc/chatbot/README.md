@@ -2,9 +2,9 @@
 
 A FastAPI demo of multi-turn chat with native OpenAI-style function
 calling. The agent answers questions about the documents in `DOCS_ROOT`
-using four tools: `list_docs`, `read_doc`, `search_docs`, and
-`set_docs_root` (lets the agent or the user switch the docs directory
-at runtime).
+using three tools: `list_docs`, `read_doc`, and `search_docs`. For local
+dev, `POST /config` switches the docs directory at runtime when the
+server runs with `CHATBOT_ALLOW_CONFIG=1`.
 
 `read_doc` is polymorphic by file extension: plain text / markdown, PDF
 (.pdf), Word (.docx), and images (OCR via tesseract).
@@ -71,7 +71,8 @@ curl -s -X POST http://localhost:8003/chat \
   -H 'Content-Type: application/json' \
   -d '{"session_id":"<paste>","message":"summarize the Q3 plans"}' | python3 -m json.tool
 
-# Switch docs root at runtime
+# Switch docs root at runtime (local dev: start the server with
+# CHATBOT_ALLOW_CONFIG=1, otherwise /config answers 404)
 curl -s -X POST http://localhost:8003/config \
   -H 'Content-Type: application/json' \
   -d '{"docs_root":"/some/other/dir"}' | python3 -m json.tool
@@ -91,9 +92,9 @@ Try these in the Chat tab of the unified UI against the bundled
    item 有哪些？"_
 6. **English / image / `read_doc`:** _"What's still un-checked on the
    whiteboard TODO?"_  (requires tesseract -- see Setup)
-7. **Switch docs root:** type a new path into the "Docs root" row at
-   the top of the Chat tab and click Apply, OR ask the agent _"switch
-   docs to /tmp/somefolder"_.
+7. **Switch docs root:** with the server started with
+   `CHATBOT_ALLOW_CONFIG=1`, type a new path into the "Docs root" row at
+   the top of the Chat tab and click Apply. The agent cannot switch it.
 
 Tool chips under each assistant reply show which tools were called and
 what came back.
@@ -112,14 +113,13 @@ PYTHONPATH=. python3 -m pytest poc/chatbot/tests -v
 | `list_docs(subdir)` | List files under a subdir of `DOCS_ROOT`. | 200 files |
 | `read_doc(path)` | Read a file. Dispatches on extension: text/markdown, PDF, DOCX, image (OCR). | 32 KB truncated |
 | `search_docs(query, max_hits)` | Case-insensitive substring search across **UTF-8 text files only** -- PDFs/DOCX/images are invisible to it; use `read_doc` for those. | 200 files, 160-char snippet |
-| `set_docs_root(path)` | Switch the docs directory. Only called when the user explicitly asks. Validates that the new path exists and is a directory. | -- |
-| `clean_text(text, context?)` | Restructure messy/stream-of-consciousness text. Delegates to text-clean-expand `/clean`. | -- |
-| `expand_text(text, context?)` | Expand brief notes in the user's voice. Delegates to `/expand`. | -- |
+| `clean_text(text, context?)` | Fix spelling, grammar and punctuation and give messy text structure, adding no content. Delegates to text-clean-expand `/clean`. | -- |
+| `expand_text(text, context?)` | Finish the note with one or two closing sentences; the note stays as written. Delegates to `/expand`. | -- |
 | `polish_text(text, context?)` | Final editing pass -- word choice + flow. Delegates to `/polish`. | -- |
 | `shorten_text(text, target)` | Shorter version. `target` 30%/50%/tweet. Delegates to `/shorten`. | -- |
 | `extract_keywords(text, max)` | 5-10 salient keywords with score. Delegates to `/keywords`. | max 20 |
 | `generate_caption(text, style)` | 1-2 sentence caption. `style` instagram/diary/tweet. Delegates to `/caption`. | -- |
-| `find_quote(text, max, lang)` | Find quotes/poetry that fit a mood. Delegates to retrieval POC `/quotes`. May return 0 matches. | -- |
+| `find_quote(text, max, lang)` | Find quotes/poetry that fit a mood. Delegates to retrieval POC `/quotes`. May return 0 matches. Offered only when the retrieval server answered at startup. | -- |
 
 All `read_doc`/`list_docs`/`search_docs` calls resolve paths under
 `DOCS_ROOT`; anything escaping is rejected with
@@ -132,8 +132,8 @@ All `read_doc`/`list_docs`/`search_docs` calls resolve paths under
 | POST | `/chat` | `{session_id?, message}` | Main chat endpoint. |
 | GET  | `/sessions/{sid}` | -- | Dump full history (debug). |
 | DELETE | `/sessions/{sid}` | -- | Clear a session. |
-| GET  | `/health` | -- | `{status, model, tools, docs_root}`. |
-| POST | `/config` | `{docs_root}` | Validate + replace `docs_root` at runtime. Returns the resolved absolute path. |
+| GET  | `/health` | -- | `{status, model, tools}`. Needs no token. |
+| POST | `/config` | `{docs_root}` | Local dev only: 404 unless the server runs with `CHATBOT_ALLOW_CONFIG=1`. Validate + replace `docs_root` at runtime. Returns the resolved absolute path. |
 
 ## Configuration
 
@@ -141,15 +141,30 @@ See `.env.example`. The important knobs:
 
 - `LLM_API_KEY` / `LLM_BASE_URL` / `LLM_MODEL` -- provider switch.
 - `DOCS_ROOT` -- initial directory. Can be changed at runtime via
-  `POST /config` (UI Docs root row) or the `set_docs_root` tool.
+  `POST /config` (UI Docs root row), only when `CHATBOT_ALLOW_CONFIG=1`.
+- `CHATBOT_ALLOW_CONFIG` -- local dev only. `1` turns on `POST /config`;
+  unset (the default, and the beta) answers 404 there.
 - `MAX_TOOL_ITERATIONS` -- safety cap on the tool-call loop.
 - `SESSION_TTL_SECONDS` -- idle eviction for in-memory sessions.
 - `TEXT_API_URL` -- URL of the text-clean-expand server. Defaults to
   `http://localhost:8001`. The chatbot's `*_text`, `extract_keywords`,
   and `generate_caption` tools HTTP-delegate to this server. If the
   text server is down, the corresponding tools return a friendly error
-  message and the agent recovers.
+  message and the agent recovers. Each call carries the `/chat`
+  request's own `Authorization` header and a fresh `X-Request-ID`, so
+  the text service's gate sees the caller: the beta token as before, or
+  a signed-in writer, whose `/expand` and `/polish` calls are metered to
+  them as `expand`.
+- `IMAGE_API_URL` -- URL of the image-generation server. Defaults to
+  `http://localhost:8002`. Canvas mode's `look_at_page` calls its
+  `/describe` with the `/chat` request's own `Authorization` header and
+  a fresh `X-Request-ID`, as the text tools do. `/describe` is not
+  metered; a signed-in writer's look counts toward their rate limit on
+  that service.
 - `RETRIEVAL_API_URL` -- URL of the retrieval POC server. Defaults to
   `http://localhost:8004`. The chatbot's `find_quote` tool
-  HTTP-delegates to this server. Server down -> tool returns an error
-  and the agent recovers.
+  HTTP-delegates to this server. At startup the chatbot asks its
+  `/health` once (2 s timeout); if it does not answer, no mode offers
+  `find_quote` and the log has one warning naming the URL. Start the
+  retrieval server first, or restart the chatbot after it. Server down
+  later -> tool returns an error and the agent recovers.
