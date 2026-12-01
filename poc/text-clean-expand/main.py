@@ -77,6 +77,13 @@ SHORTEN_SYSTEM = (_PROMPT_DIR / "shorten.txt").read_text(encoding="utf-8")
 KEYWORDS_SYSTEM = (_PROMPT_DIR / "keywords.txt").read_text(encoding="utf-8")
 CAPTION_SYSTEM = (_PROMPT_DIR / "caption.txt").read_text(encoding="utf-8")
 MOOD_SYSTEM = (_PROMPT_DIR / "mood.txt").read_text(encoding="utf-8")
+# Added after the route's own prompt when /clean or /rewrite gets selected
+# words (#238).
+SELECTION_SYSTEM = (_PROMPT_DIR / "selection.txt").read_text(encoding="utf-8")
+CLEAN_SELECTION_RULE = (
+    "Fix only typos, spelling, punctuation and grammar inside the selection; "
+    "keep every word that is already correct."
+)
 
 
 class TextRequest(BaseModel):
@@ -112,20 +119,47 @@ class PolishResponse(BaseModel):
 REWRITE_TEXT_CAP = 3000
 REWRITE_INSTRUCTION_CAP = 500
 REWRITE_CONTEXT_CAP = 8000
-# Our tag names in any case, with spaces or line breaks, attributes, a
-# self-closing slash, or fullwidth angle brackets (U+FF1C, U+FF1E).
-_REWRITE_TAG = re.compile(
-    r"[<\uff1c]\s*(?:/\s*)?(?:request|block|context)\b[^<>\uff1c\uff1e]*[>\uff1e]", re.IGNORECASE
-)
+# Selected words (#238): `before` and `after` are the rest of the block on
+# each side of the selection. The app cuts each to this many code points on
+# its far side and keeps its own full copy for the splice.
+SELECTION_SIDE_CAP = 4000
 
 
-def _strip_rewrite_tags(s: str) -> str:
+def _tag_pattern(*names: str) -> "re.Pattern[str]":
+    """Our tag `names` in any case, with spaces or line breaks, attributes,
+    a self-closing slash, or fullwidth angle brackets (U+FF1C, U+FF1E)."""
+    return re.compile(
+        r"[<\uff1c]\s*(?:/\s*)?(?:" + "|".join(names) + r")\b[^<>\uff1c\uff1e]*[>\uff1e]", re.IGNORECASE
+    )
+
+
+_REWRITE_TAG = _tag_pattern("request", "block", "context")
+# /clean and /rewrite with selected words: today's names and the three new ones.
+_SELECTION_TAG = _tag_pattern("request", "block", "context", "before", "after", "selection")
+
+
+def _strip_tags(s: str, tag: "re.Pattern[str]" = _REWRITE_TAG) -> str:
     """`s` without our tag names. Repeated until none is left: one pass
     over "</req</request>uest>" leaves "</request>"."""
     while True:
-        s, n = _REWRITE_TAG.subn("", s)
+        s, n = tag.subn("", s)
         if not n:
             return s
+
+
+def _side_field(side: str):
+    return Field(
+        None,
+        max_length=SELECTION_SIDE_CAP,
+        description=f"With selected words: the block {side} them, \"\" at the block's edge",
+    )
+
+
+class CleanRequest(TextRequest):
+    """/clean's request: TextRequest, plus the words around a selection (#238)."""
+
+    before: Optional[str] = _side_field("before")
+    after: Optional[str] = _side_field("after")
 
 
 class RewriteRequest(BaseModel):
@@ -136,6 +170,8 @@ class RewriteRequest(BaseModel):
     context: Optional[str] = Field(
         None, max_length=REWRITE_CONTEXT_CAP, description="Optional nearby text from the same note"
     )
+    before: Optional[str] = _side_field("before")
+    after: Optional[str] = _side_field("after")
 
 
 class RewriteResponse(BaseModel):
@@ -778,10 +814,195 @@ def _join_addition(note: str, addition: str) -> str:
     return note + " " + addition
 
 
+# -- Selected words: a replacement fitted between `before` and `after` (#238) --
+
+# A letter or digit inside a word: a cut between two of them splits it. Han
+# and kana characters are words of their own (as in _WORD).
+_IN_WORD = re.compile(rf"[^\W_{_HAN_OR_KANA}]")
+# Sentence end marks, and the closers _SENTENCE_END keeps with a sentence.
+_END_MARKS = ".!?\u3002\uff01\uff1f"
+_CLOSERS = "\"')]\u2019\u201d\u300d\u300f\uff09"
+_LINE_BREAK = re.compile(r"\r\n|\r|\n")
+
+
+def _splits_word(text: str, i: int) -> bool:
+    """A cut of `text` at `i` falls inside a word."""
+    return 0 < i < len(text) and bool(_IN_WORD.match(text[i - 1])) and bool(_IN_WORD.match(text[i]))
+
+
+def _edge_marks(text: str, at_end: bool) -> str:
+    """The marks (no letter, digit or space) `text` ends with, or starts
+    with, spaces aside. A loop, not a regex: "[^\\w\\s]+$" is quadratic on a
+    long run of marks."""
+    text = text.rstrip() if at_end else text.lstrip()
+    n = 0
+    for ch in reversed(text) if at_end else text:
+        if ch.isalnum() or ch.isspace():
+            break
+        n += 1
+    return text[len(text) - n :] if at_end else text[:n]
+
+
+def _letters(text: str):
+    """The letters and digits of `text`, each lowercased on its own, and
+    where each one is in `text`."""
+    where = [i for i, ch in enumerate(text) if ch.isalnum()]
+    folded = []
+    for i in where:
+        low = text[i].lower()
+        folded.append(low if len(low) == 1 else text[i])
+    return "".join(folded), where
+
+
+def _without_echo_of_before(before: str, reply: str) -> str:
+    """`reply` without the end of `before` at its start, compared on letters
+    and digits only, as _after_note does. The echo is two words or more and
+    starts at a word start in `before`: a reply that starts with the one
+    word `before` ends on ("...until the" + "The streetlamps ...") is new
+    words, not an echo."""
+    b, b_at = _letters(before)
+    r, r_at = _letters(reply)
+    for k in range(min(len(b), len(r)), 0, -1):
+        if not b.endswith(r[:k]):
+            continue
+        start, end = b_at[len(b) - k], r_at[k - 1] + 1
+        if _splits_word(before, start) or _splits_word(reply, end):
+            continue
+        if len(_words(before[start:])) < 2:
+            break  # a shorter echo has fewer words still
+        rest = reply[end:].lstrip()
+        # The marks between the echo and the new words are the joint
+        # `before` already has: "After dinner," + " we ...".
+        marks = _edge_marks(before, at_end=True)
+        if marks and rest.startswith(marks):
+            rest = rest[len(marks) :].lstrip()
+        return rest
+    return reply
+
+
+def _without_echo_of_after(reply: str, after: str) -> str:
+    """`reply` without the start of `after` at its end: the mirror of
+    _without_echo_of_before."""
+    a, a_at = _letters(after)
+    r, r_at = _letters(reply)
+    for k in range(min(len(a), len(r)), 0, -1):
+        if not r.endswith(a[:k]):
+            continue
+        start, end = r_at[len(r) - k], a_at[k - 1] + 1
+        if _splits_word(reply, start) or _splits_word(after, end):
+            continue
+        if len(_words(after[:end])) < 2:
+            break
+        rest = reply[:start].rstrip()
+        marks = _edge_marks(after, at_end=False)
+        if marks and rest.endswith(marks):
+            rest = rest[: -len(marks)].rstrip()
+        return rest
+    return reply
+
+
+def _whole_lines(before: str, after: str) -> bool:
+    """The selection starts a line (or the block) and ends one."""
+    start = before.rstrip(" \t")
+    end = after.lstrip(" \t")
+    return (not start or start.endswith(("\n", "\r"))) and (not end or end.startswith(("\n", "\r")))
+
+
+def _mid_sentence(before: str) -> bool:
+    """`before` stops inside a sentence: words with no end mark after them
+    and no line break."""
+    body = before.rstrip(" \t")
+    return bool(body.strip()) and not body.endswith(("\n", "\r")) and not _ends_sentence(body)
+
+
+def _carries_on(after: str) -> bool:
+    """`after` carries the selection's sentence on: it starts (spaces
+    aside, not after a line break) with a lowercase letter, a mark or a Han
+    character."""
+    first = after.lstrip(" \t")[:1]
+    if not first or first.isspace():
+        return False
+    return first.islower() or not first.isalnum() or bool(_HAN.match(first))
+
+
+def _fit_selection(before: str, selection: str, reply: str, after: str) -> str:
+    """A model reply for selected words, fitted back between `before` and
+    `after` (which the app puts back exactly as they are). "" when nothing
+    is left.
+    1. Echoes of `before` at the reply's start and of `after` at its end go.
+    2. Unless the selection is whole lines, line breaks become one space
+       (nothing in Chinese).
+    3. After a `before` that stops mid-sentence, a lowercase selection's
+       replacement does not start with a capital that names no one (the
+       #139 _NOT_NAMES rule: "The" -> "the"; "Mei", "I" and "IT" stay).
+    4. A selection with no end mark, followed by words that carry its
+       sentence on, gets a replacement with no end mark either; closers
+       stay."""
+    if before:
+        reply = _without_echo_of_before(before, reply)
+    if after:
+        reply = _without_echo_of_after(reply, after)
+    if not _whole_lines(before, after):
+        lines = (line.strip(" \t") for line in _LINE_BREAK.split(reply))
+        reply = ("" if _join_language(selection) == "zh" else " ").join(line for line in lines if line)
+    reply = reply.strip()
+    first = _FIRST_WORD.match(reply)
+    if first and _mid_sentence(before) and selection[:1].islower():
+        word = first.group()
+        if word.lower() in _NOT_NAMES and word[0].isupper() and word[1:] == word[1:].lower():
+            reply = reply[0].lower() + reply[1:]
+    if not _ends_sentence(selection) and _carries_on(after) and _ends_sentence(reply):
+        body = reply.rstrip(_CLOSERS)
+        reply = body.rstrip(_END_MARKS).rstrip() + reply[len(body) :]
+    return reply
+
+
+def _with_selection_rules(system: str) -> str:
+    """A route's system prompt, then the rules for selected words."""
+    return system.rstrip() + "\n\n" + SELECTION_SYSTEM
+
+
+def _selection_message(before: str, selection: str, after: str) -> str:
+    """The selection and the words around it, as tagged data. Our tag names
+    are dropped from each field so none can close its section and forge
+    another."""
+    data = lambda s: _strip_tags(s, _SELECTION_TAG)  # noqa: E731
+    return (
+        f"<before>\n{data(before)}\n</before>\n\n"
+        f"<selection>\n{data(selection)}\n</selection>\n\n"
+        f"<after>\n{data(after)}\n</after>"
+    )
+
+
+def _no_replacement() -> HTTPException:
+    """The 502 for a reply that leaves nothing for the selected words (not
+    charged)."""
+    print("Selection: the model gave no replacement; answering 502")
+    return HTTPException(status_code=502, detail="LLM reply left nothing for the selected words")
+
+
 @app.post("/clean", response_model=CleanResponse)
-async def clean_text(req: TextRequest):
-    """Clean up messy text: fix typos, punctuation, grammar and structure long text. Adds nothing (#132)."""
-    cleaned = await call_llm(CLEAN_SYSTEM, req.text, max_tokens=2048, temperature=0.3)
+async def clean_text(req: CleanRequest):
+    """Clean up messy text: fix typos, punctuation, grammar and structure long text. Adds nothing (#132).
+    With `before` / `after`, `text` is the selected words: only they are
+    fixed, and `cleaned` is their replacement (#238)."""
+    if req.before is None and req.after is None:
+        cleaned = await call_llm(CLEAN_SYSTEM, req.text, max_tokens=2048, temperature=0.3)
+        return CleanResponse(original=req.text, cleaned=cleaned)
+    before, after = req.before or "", req.after or ""
+    # `context` stays ignored, as in today's /clean. reject_cut: the reply
+    # replaces the words in place, so a cut one would drop their end.
+    cleaned = await call_llm(
+        _with_selection_rules(CLEAN_SYSTEM) + "\n\n" + CLEAN_SELECTION_RULE,
+        _selection_message(before, req.text, after),
+        max_tokens=2048,
+        language_ref=req.text,
+        temperature=0.3,
+        reject_cut=True,
+        shape=lambda reply: _fit_selection(before, req.text, reply, after),
+    )
+    if not cleaned:
+        raise _no_replacement()
     return CleanResponse(original=req.text, cleaned=cleaned)
 
 
@@ -827,22 +1048,38 @@ async def polish_text(req: TextRequest):
 
 @app.post("/rewrite", response_model=RewriteResponse)
 async def rewrite_text(req: RewriteRequest):
-    """Rewrite one block following the user's free-form instruction."""
+    """Rewrite one block following the user's free-form instruction. With
+    `before` / `after`, `text` is the selected words: only they change, and
+    `rewritten` is their replacement (#238)."""
     # The instruction and context are tagged data in the user turn, never
-    # part of the system prompt. The reply follows the block's language,
-    # not the instruction's.
+    # part of the system prompt. The reply follows the block's language
+    # (with selected words, theirs), not the instruction's.
     # Our tag names are dropped from the fields so none can close its
     # section and forge another.
-    data = _strip_rewrite_tags
-    user_msg = f"<request>\n{data(req.instruction)}\n</request>\n\n<block>\n{data(req.text)}\n</block>"
+    selection = req.before is not None or req.after is not None
+    before, after = req.before or "", req.after or ""
+    data = (lambda s: _strip_tags(s, _SELECTION_TAG)) if selection else _strip_tags
+    user_msg = f"<request>\n{data(req.instruction)}\n</request>\n\n"
+    if selection:
+        user_msg += _selection_message(before, req.text, after)
+    else:
+        user_msg += f"<block>\n{data(req.text)}\n</block>"
     if req.context:
         user_msg += f"\n\n<context>\n{data(req.context)}\n</context>"
     # reject_cut: the app shows the reply in place of the block, so an empty
     # reply would blank it and a max_tokens-cut one would drop its end; a 502
     # (not charged) leaves the block as it is.
     rewritten = await call_llm(
-        REWRITE_SYSTEM, user_msg, max_tokens=2048, language_ref=req.text, temperature=0.3, reject_cut=True
+        _with_selection_rules(REWRITE_SYSTEM) if selection else REWRITE_SYSTEM,
+        user_msg,
+        max_tokens=2048,
+        language_ref=req.text,
+        temperature=0.3,
+        reject_cut=True,
+        shape=(lambda reply: _fit_selection(before, req.text, reply, after)) if selection else None,
     )
+    if selection and not rewritten:
+        raise _no_replacement()
     return RewriteResponse(original=req.text, rewritten=rewritten)
 
 
