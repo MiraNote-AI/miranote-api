@@ -421,15 +421,38 @@ _GROUNDING_CHECK_SYSTEM = (
     "Reply with a JSON array of short strings quoting the invented claims, "
     "[] if there are none. Reply with JSON only, no other text."
 )
+# /expand's insert mode (#238) puts its sentences inside the note, where an
+# invented detail reads as the writer's own. On real notes it gave actions
+# to someone else and added details of taste, look and how a body felt,
+# opinions and causes the note never had, so its checker lists those too.
+_INSERT_GROUNDING_CHECK_SYSTEM = (
+    "You are a strict fact checker for a journal app. Compare NOTE and "
+    "EXPANSION, one or two sentences to be added inside NOTE. List every "
+    "claim in EXPANSION that NOTE does not support:\n"
+    "- concrete facts NOTE never states: events, actions, people, places, "
+    "times, numbers, objects, quoted dialogue;\n"
+    "- actions given to a different person than in NOTE, or changed from "
+    "what NOTE says was done;\n"
+    "- sensory or physical descriptions of things NOTE does not describe: "
+    "how something tasted, looked, sounded, smelled or felt, or how a body "
+    "felt;\n"
+    "- opinions about things NOTE has no opinion on;\n"
+    "- causes and effects NOTE does not state.\n"
+    "Feelings and reflections about what NOTE says, and rephrasings of NOTE "
+    "content, are fine and must NOT be listed. "
+    "Reply with a JSON array of short strings quoting the unsupported claims, "
+    "[] if there are none. Reply with JSON only, no other text."
+)
 
 
-async def _grounding_violations(note: str, expansion: str) -> list[str]:
-    """Concrete facts in `expansion` that `note` never stated ([] on checker
-    failure -- the checker must never take the endpoint down)."""
+async def _grounding_violations(note: str, expansion: str, system: str = _GROUNDING_CHECK_SYSTEM) -> list[str]:
+    """Concrete facts in `expansion` that `note` never stated, by the
+    checker prompt `system` ([] on checker failure -- the checker must never
+    take the endpoint down)."""
     try:
         raw = await _completion(
             [
-                {"role": "system", "content": _GROUNDING_CHECK_SYSTEM},
+                {"role": "system", "content": system},
                 {"role": "user", "content": f"NOTE:\n{note}\n\nEXPANSION:\n{expansion}"},
             ],
             max_tokens=512,
@@ -469,6 +492,7 @@ async def call_llm(
     any_chinese: bool = False,
     shape: Optional[Callable[[str], str]] = None,
     grounding_note: Optional[str] = None,
+    grounding_system: Optional[str] = None,
 ) -> str:
     """Call the LLM; the reply must match the main language of
     `language_ref` (defaults to `user_text`): Chinese stays Chinese
@@ -478,7 +502,9 @@ async def call_llm(
     the closing addition), before it is checked, so the checks and their
     retries read that part only. The grounding check compares the reply
     with `grounding_note` (defaults to `user_text`; /expand's insert mode
-    gives the plain block, without its tags).
+    gives the plain block, without its tags), by the checker prompt
+    `grounding_system` (defaults to _GROUNDING_CHECK_SYSTEM; insert mode
+    gives its stricter one).
 
     The model sometimes ignores these rules in the prompt, so violations are
     detected here and corrected with one explicit retry. If the retry
@@ -507,7 +533,11 @@ async def call_llm(
     # a fact-checker pass lists invented specifics, one rewrite removes them.
     # An empty reply has nothing to check.
     if grounding_check and reply:
-        violations = await _grounding_violations(user_text if grounding_note is None else grounding_note, reply)
+        violations = await _grounding_violations(
+            user_text if grounding_note is None else grounding_note,
+            reply,
+            _GROUNDING_CHECK_SYSTEM if grounding_system is None else grounding_system,
+        )
         if violations:
             listed = "\n".join(f"- {v}" for v in violations)
             messages += [
@@ -1209,7 +1239,7 @@ async def _expand_insert(
     if context:
         user_msg += f"\n\n<context>\n{data(context)}\n</context>"
     # The language and the facts are the whole block's: the check reads the
-    # plain block, not the tagged message.
+    # plain block, not the tagged message, with insert mode's own checker.
     addition = await call_llm(
         EXPAND_INSERT_SYSTEM,
         user_msg,
@@ -1218,6 +1248,7 @@ async def _expand_insert(
         temperature=0.3,
         grounding_check=True,
         grounding_note=block,
+        grounding_system=_INSERT_GROUNDING_CHECK_SYSTEM,
         shape=lambda reply: _insert_addition(head, reply, tail),
     )
     if not addition:

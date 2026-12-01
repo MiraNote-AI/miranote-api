@@ -820,3 +820,121 @@ def test_polish_ignores_the_selection_fields(client):
         {"role": "system", "content": _prompt("polish.txt")},
         {"role": "user", "content": "morning light warm."},
     ]
+
+
+# -- Grounding in insert mode ------------------------------------------------
+# On real notes, insert mode invented more than today's Expand: details of
+# taste, look and how a body felt, judgements the note never made, causes it
+# never stated, and an action given to someone else. Its prompt now allows
+# only feelings, meaning and the note's own details, and its fact check has
+# its own, stricter prompt. Today's routes keep theirs.
+
+# Today's checker prompt, byte for byte, as /expand has sent it since #132.
+TODAYS_CHECKER = (
+    "You are a strict fact checker for a journal app. Compare NOTE and "
+    "EXPANSION. List every concrete factual claim in EXPANSION that is not "
+    "supported by NOTE: events, actions, people, places, times, numbers, "
+    "objects, quoted dialogue. Feelings, generic reflections, intentions, and "
+    "rephrasings of NOTE content are fine and must NOT be listed. "
+    "Reply with a JSON array of short strings quoting the invented claims, "
+    "[] if there are none. Reply with JSON only, no other text."
+)
+
+
+def test_expand_insert_prompt_allows_only_feelings_meaning_and_the_notes_details(client):
+    _, calls = _expand(client, LUNCH, OLD_TIMES)
+
+    system = calls[0]["messages"][0]["content"]
+    assert system == _prompt("expand_insert.txt")
+    assert system.isascii()
+    lowered = system.lower()
+    # What the sentences may say.
+    for allowed in [
+        "how the writer feels about what the selected words describe",
+        "what it meant to them",
+        "restate details the note already gives",
+    ]:
+        assert allowed in lowered
+    # What they may not, said plainly.
+    for banned in [
+        "no new sensory or physical details",
+        "taste, look, sound, smell",
+        "how the writer's body felt",
+        "no judgements of things the note does not judge",
+        "no causes or effects the note does not state",
+        "never change who did what",
+    ]:
+        assert banned in lowered
+    # The old wording that invited new detail is gone.
+    for gone in ["say more about", "say more, don't invent"]:
+        assert gone not in lowered
+
+
+def test_expand_insert_uses_its_own_grounding_checker(client):
+    _, calls = _expand(client, LUNCH, OLD_TIMES)
+
+    checker = calls[1]["messages"][0]["content"]
+    assert checker != TODAYS_CHECKER
+    assert checker.isascii()
+    for listed in [
+        "actions given to a different person than in NOTE",
+        "sensory or physical descriptions of things NOTE does not describe",
+        "opinions about things NOTE has no opinion on",
+        "causes and effects NOTE does not state",
+    ]:
+        assert listed in checker
+    # Feelings and reflections stay allowed; the reply is the same JSON.
+    assert "Feelings and reflections about what NOTE says" in checker
+    assert "must NOT be listed" in checker
+    assert "Reply with JSON only" in checker
+    assert calls[1]["messages"][1]["content"] == f"NOTE:\n{LUNCH_BLOCK}\n\nEXPANSION:\n{OLD_TIMES}"
+
+
+def test_expand_insert_grounded_rewrite_follows_the_stricter_checker(client):
+    """What the insert checker flags (here an action given to someone else)
+    goes back to the model under the insert prompt, as before."""
+    test_client, fake_llm = client
+    swapped = "I'm glad Mei picked the spot."
+    fake_llm.reply_with(swapped, '["Mei picked the spot"]', OLD_TIMES)
+
+    r = test_client.post("/expand", json=LUNCH)
+
+    _assert_inserted(r, LUNCH, " " + OLD_TIMES)
+    calls = fake_llm.chat.completions.calls
+    assert len(calls) == 3
+    assert calls[1]["messages"][0]["content"] != TODAYS_CHECKER
+    assert calls[2]["messages"][0]["content"] == _prompt("expand_insert.txt")
+    assert "- Mei picked the spot" in calls[2]["messages"][3]["content"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"text": TRIP_NOTE},
+        {"text": TRIP_NOTE, "context": "Sunday."},
+        # Words selected in the last sentence: today's Expand on the block.
+        {"before": "Took the early train to the coast. Walked the pier with ", "text": "Mei."},
+    ],
+    ids=["no-fields", "context", "whole-block-path"],
+)
+def test_todays_expand_keeps_todays_grounding_checker(client, body):
+    """Guard: today's /expand sends today's checker prompt, byte for byte."""
+    r, calls = _expand(client, body, CLOSING)
+
+    assert r.status_code == 200, r.text
+    assert r.json() == {"original": TRIP_NOTE, "expanded": TRIP_NOTE + " " + CLOSING}
+    assert calls[1]["messages"][0]["content"] == TODAYS_CHECKER
+
+
+@pytest.mark.parametrize("path", ["/clean", "/rewrite"])
+@pytest.mark.parametrize("selection", [False, True], ids=["whole-block", "selection"])
+def test_clean_and_rewrite_run_no_grounding_check(client, path, selection):
+    """Guard: neither route has a fact check, with or without selected words."""
+    body = _selection_body(path) if selection else {"text": "lights came on"}
+    if path == "/rewrite":
+        body.setdefault("instruction", "more vivid")
+    r, calls = _post(client, path, body, "streetlamps flickered on")
+
+    assert r.status_code == 200, r.text
+    assert len(calls) == 1
+    assert "fact checker" not in calls[0]["messages"][0]["content"]

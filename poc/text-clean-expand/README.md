@@ -154,8 +154,12 @@ without them each route behaves exactly as above, byte for byte, and
     block, exactly as if the app had posted `{"text": block}`.
   - Otherwise insert mode, with `prompts/expand_insert.txt` and the note
     as `<note>before<selected>text</selected>until_insert<insert/>rest</note>`.
-    One or two sentences about the selected words, grounded in the whole
-    block (the fact check reads the plain block), in its main language.
+    One or two sentences about what the selected words describe: how the
+    writer feels about it, what it meant to them, or details the note
+    already gives. No new sensory or physical details, judgements, causes
+    or effects, and no action moved to someone else. The fact check reads
+    the plain block with its own, stricter checker prompt, which also lists
+    those (today's Expand keeps its checker). In the block's main language.
     Sentences that repeat the note before the insert point or restate or
     pre-empt the words after it are dropped (the same content-word checks
     as above), and the FIRST two of the rest are kept. They end with an
