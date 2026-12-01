@@ -112,6 +112,68 @@ ending") applied to the block being written.
   turn; the prompt (`prompts/rewrite.txt`) refuses to take instructions
   from them beyond the edit itself.
 
+## Selected words (`/clean`, `/rewrite`, `/expand`)
+
+The app can run Clean up, Rewrite and Expand on words selected inside the
+block being written (miranote-ios #238). Every new field is optional:
+without them each route behaves exactly as above, byte for byte, and
+`/polish` takes none.
+
+- `before`, `after`: the rest of the block on each side of the selected
+  words, which are `text`; `before + text + after` is the whole block.
+  `""` means the selection touches the block's start or end. At most 4000
+  code points each (the app cuts the far end and keeps its own full copy).
+  Either one present (not `null`) turns selection mode on.
+- `/clean` and `/rewrite`: the model sees `<before>`, `<selection>` and
+  `<after>` (with `/rewrite`'s `<request>` first and `<context>` last;
+  `/clean` still ignores `context`) and `prompts/selection.txt` after the
+  route's prompt; `/clean` adds one line: fix only inside the selection.
+  The response keeps its keys: `original` is the selected words and
+  `cleaned` / `rewritten` their replacement, which the app splices in.
+  The server fits the replacement to the words around it:
+  - an echo of the end of `before` at its start, or of the start of
+    `after` at its end (two words or more, letters and digits compared),
+    is taken off;
+  - unless the selection is whole lines, line breaks become one space
+    (nothing in Chinese);
+  - after a `before` that stops mid-sentence, a lowercase selection's
+    replacement loses a capital that names no one (`The` -> `the`;
+    names, `I` and words in capitals keep theirs);
+  - a selection with no end mark, followed by words that carry its
+    sentence on (lowercase, a mark or Han), gets a replacement with no
+    end mark either; closing quotes and brackets stay.
+  The language check follows the selection. A replacement that is empty
+  after fitting is a 502 `{"detail": "LLM reply left nothing for the
+  selected words"}` (not charged); `/clean` in selection mode also
+  answers 502 for an empty or cut reply, as `/rewrite` does.
+- `/expand` also takes `until_insert`: the start of `after` up to the
+  insert point, which the app computes (the end of the sentence, line or
+  list in which the selection ends). It must be a prefix of `after`
+  (422 otherwise, and 422 when it is set without `after`).
+  - Only whitespace after the insert point: today's Expand on the whole
+    block, exactly as if the app had posted `{"text": block}`.
+  - Otherwise insert mode, with `prompts/expand_insert.txt` and the note
+    as `<note>before<selected>text</selected>until_insert<insert/>rest</note>`.
+    One or two sentences about what the selected words describe: how the
+    writer feels about it, what it meant to them, or details the note
+    already gives. No new sensory or physical details, judgements, causes
+    or effects, and no action moved to someone else. The fact check reads
+    the plain block with its own, stricter checker prompt, which also lists
+    those (today's Expand keeps its checker). In the block's main language.
+    Clauses copied word for word from the note go first: at the start,
+    any clause of the sentence before the insert point; anywhere, a whole
+    sentence of the block (from four Han or kana characters, or two Latin
+    words, so shared names stay). Then sentences that repeat the note
+    before the insert point or restate or pre-empt the words after it are
+    dropped (the same content-word checks as above), and the FIRST two of
+    the rest are kept. They end with an
+    end mark, start with a capital after a sentence end when the writer
+    uses capitals, and go on their own line after a line with no end mark
+    or a list. The response adds `added`, the exact characters inserted:
+    `{"original": block, "expanded": head + added + rest, "added": added}`,
+    where head is `before + text + until_insert`. Nothing else in the
+    block changes. No usable addition is the usual 502, not charged.
+
 ## Setup
 
 ```bash
