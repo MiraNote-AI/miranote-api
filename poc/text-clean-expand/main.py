@@ -10,6 +10,7 @@ import json
 import os
 import re
 import asyncio
+from bisect import bisect_left
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Annotated, Callable, List, Literal, Optional, get_args
@@ -1082,16 +1083,125 @@ def _starts_with_capital(head: str) -> bool:
     return bool(sentences) and sentences[-1].lstrip(" \t\"'(\u201c\u2018")[:1].isupper()
 
 
+# Marks that end a clause inside a sentence (comma, semicolon, colon, and
+# their full-width and Chinese forms).
+_CLAUSE_MARKS = ",;:\u3001\uff0c\uff1b\uff1a"
+_HAN_OR_KANA_CHAR = re.compile(f"[{_HAN_OR_KANA}]")
+
+
+def _clauses(piece: str) -> List[str]:
+    """`piece` cut after each clause mark; the mark and the spaces after it
+    stay with the clause before it, so the pieces join back to `piece`."""
+    clauses, start, i = [], 0, 0
+    while i < len(piece):
+        if piece[i] in _CLAUSE_MARKS:
+            i += 1
+            while i < len(piece) and piece[i].isspace():
+                i += 1
+            clauses.append(piece[start:i])
+            start = i
+        else:
+            i += 1
+    if start < len(piece):
+        clauses.append(piece[start:])
+    return clauses
+
+
+def _long_enough_to_copy(words: List[str]) -> bool:
+    """Words long enough to count as a copy: four Han or kana characters,
+    or two Latin words (the echo floor of _fit_selection), one Latin word
+    counting as two characters. A shorter match is a shared word or name."""
+    return sum(1 if _HAN_OR_KANA_CHAR.match(w) else 2 for w in words) >= 4
+
+
+def _without_copies(pieces: List[str], head: str, block: str) -> List[str]:
+    """`pieces` (reply sentences) without the clauses copied from the note,
+    word for word (_words: a word per Han or kana character, so Chinese and
+    Japanese copies are found by character):
+    - at the start of the addition, every clause copied from the head's last
+      sentence, the one that ends at the insert point;
+    - anywhere, every run of whole clauses that is a whole sentence of the
+      block.
+    A clause goes with its trailing comma or mark. What is left of a sentence
+    is kept if it is still one (two words or more, one with content), with
+    the sentence's end mark and first capital, and no leading "and"; else
+    the sentence goes. Clauses under _long_enough_to_copy are not copies."""
+    lines = [line for line in head.splitlines() if line.strip()]
+    last = _sentences(lines[-1])[-1] if lines else ""
+    last_run = " " + " ".join(_words(last)) + " "
+    sentences = set()
+    for line in block.splitlines():
+        for sentence in _sentences(line):
+            words = tuple(_words(sentence))
+            if _long_enough_to_copy(list(words)):
+                sentences.add(words)
+    kept = []
+    for piece in pieces:
+        clauses = _clauses(piece)
+        words = [_words(c) for c in clauses]
+        copied = [False] * len(clauses)
+        if not kept:
+            for i, w in enumerate(words):
+                if not (w and _long_enough_to_copy(w) and " " + " ".join(w) + " " in last_run):
+                    break
+                copied[i] = True
+        # Whole sentences of the block: found in the piece's words, kept only
+        # where they start and end on clause boundaries. A find per
+        # sentence, not a loop over runs of clauses, so a reply full of
+        # commas stays linear.
+        starts, piece_words = [], []
+        for w in words:
+            starts.append(len(piece_words))
+            piece_words += w
+        bounds = set(starts) | {len(piece_words)}
+        piece_run = " " + " ".join(piece_words) + " "
+        at, offset = {}, 1
+        for n, w in enumerate(piece_words):
+            at[offset] = n
+            offset += len(w) + 1
+        for sentence in sentences:
+            needle = " " + " ".join(sentence) + " "
+            k = piece_run.find(needle)
+            while k != -1:
+                i = at[k + 1]
+                j = i + len(sentence)
+                if i in bounds and j in bounds:
+                    for c in range(bisect_left(starts, i), bisect_left(starts, j)):
+                        copied[c] = True
+                k = piece_run.find(needle, k + 1)
+        if not any(copied):
+            kept.append(piece)
+            continue
+        rest = "".join(c for c, gone in zip(clauses, copied) if not gone).strip()
+        rest = rest.rstrip(_CLAUSE_MARKS + " \t")
+        if copied[0]:
+            rest = re.sub(r"^and\s+", "", rest, flags=re.IGNORECASE)
+            if piece.lstrip()[:1].isupper() and rest[:1].islower():
+                rest = rest[0].upper() + rest[1:]
+        # The sentence's end mark, when its clause went (not its closers:
+        # their opening quote or bracket may have gone too).
+        body = piece.rstrip().rstrip(_CLOSERS)
+        ending = body[len(body.rstrip(_END_MARKS)) :]
+        if ending and rest.rstrip(_CLOSERS)[-1:] not in _END_MARKS:
+            rest += ending
+        rest_words = _words(rest)
+        if len(rest_words) >= 2 and _content(rest_words):
+            kept.append(piece[: len(piece) - len(piece.lstrip())] + rest)
+    return kept
+
+
 def _insert_addition(head: str, reply: str, tail: str) -> str:
     """The addition in a model reply to /expand's insert mode, or "" when
-    no letter or digit is left: the reply without what repeats the note so
-    far (as in _closing_addition) and without what restates or pre-empts
-    `tail`, cut to its FIRST EXPAND_MAX_SENTENCES sentences (they follow the
-    selected words; today's mode keeps the last ones, which close the note).
-    It ends with an end mark ("." or, in Chinese, U+3002), and after a head
-    that ends a sentence it starts with a capital when the writer's last
+    no letter or digit is left: the reply without clauses copied from the
+    note (_without_copies), without what repeats the note so far (as in
+    _closing_addition) and without what restates or pre-empts `tail`, cut
+    to its FIRST EXPAND_MAX_SENTENCES sentences (they follow the selected
+    words; today's mode keeps the last ones, which close the note). It ends
+    with an end mark ("." or, in Chinese, U+3002), and after a head that
+    ends a sentence it starts with a capital when the writer's last
     sentence does."""
-    pieces = _without_repeat(_sentences(_after_note(reply, head)), head)
+    pieces = _without_copies(_sentences(_after_note(reply, head)), head, head + tail)
+    pieces = _without_repeat(pieces, head)
     pieces = _without_tail_repeats(pieces, tail)[:EXPAND_MAX_SENTENCES]
     addition = "".join(pieces).strip().lstrip(_LEADING_MARKS)
     if not any(ch.isalnum() for ch in addition):

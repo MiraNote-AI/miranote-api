@@ -938,3 +938,124 @@ def test_clean_and_rewrite_run_no_grounding_check(client, path, selection):
     assert r.status_code == 200, r.text
     assert len(calls) == 1
     assert "fact checker" not in calls[0]["messages"][0]["content"]
+
+
+# -- Verbatim copies in insert mode ------------------------------------------
+# On a real run the addition started with the clause just before the insert
+# point, word for word, so the block read "... the pork was a bit salty. The
+# pork was a bit salty, but ...". The repeat checks drop whole sentences
+# only; a copied clause followed by new words got through.
+
+# "Had lunch with Xiaomei at a little place by the river today. We ordered
+# [red-braised pork and stir-fried pea shoots], the pork was a bit salty.^
+# After eating we walked a loop along the river, then home." (the probe's
+# meal note, with its typo)
+MEAL = {
+    "before": "\u4eca\u5929\u548c\u5c0f\u7f8e\u5728\u6cb3\u8fb9\u7684\u5c0f\u9986\u5b50\u5403\u5348\u996d\u3002\u6211\u4eec\u70b9\u4e86",
+    "text": "\u7ea2\u70e7\u8089\u548c\u6e05\u6284\u8c46\u82d7",
+    "until_insert": "\uff0c\u7ea2\u70e7\u8089\u6709\u70b9\u54b8\u3002",
+    "after": "\uff0c\u7ea2\u70e7\u8089\u6709\u70b9\u54b8\u3002\u5403\u5b8c\u6cbf\u7740\u6cb3\u8d70\u4e86\u4e00\u5708\u624d\u56de\u5bb6\u3002",
+}
+# The probe's reply, verbatim: "The pork was a bit salty, but having this
+# lunch with Xiaomei, I was still quite happy."
+MEAL_COPY = "\u7ea2\u70e7\u8089\u6709\u70b9\u54b8\uff0c\u4e0d\u8fc7\u548c\u5c0f\u7f8e\u4e00\u8d77\u5403\u8fd9\u987f\u5348\u996d\uff0c\u6211\u8fd8\u662f\u633a\u5f00\u5fc3\u7684\u3002"
+MEAL_REST = "\u4e0d\u8fc7\u548c\u5c0f\u7f8e\u4e00\u8d77\u5403\u8fd9\u987f\u5348\u996d\uff0c\u6211\u8fd8\u662f\u633a\u5f00\u5fc3\u7684\u3002"
+# "We walked up to the [castle] and the view from the top was huge.^ Dinner
+# was by the river."
+VIEW = {
+    "before": "We walked up to the ",
+    "text": "castle",
+    "until_insert": " and the view from the top was huge.",
+    "after": " and the view from the top was huge. Dinner was by the river.",
+}
+
+
+@pytest.mark.parametrize(
+    "body, reply, added",
+    [
+        (MEAL, MEAL_COPY, MEAL_REST),  # the probe's reply
+        (VIEW, "The view from the top was huge, and I was glad we went.", " I was glad we went."),
+        # Two clauses copied: the whole sentence before the insert point.
+        (MEAL, "\u6211\u4eec\u70b9\u4e86\u7ea2\u70e7\u8089\u548c\u6e05\u6284\u8c46\u82d7\uff0c\u7ea2\u70e7\u8089\u6709\u70b9\u54b8\uff0c" + MEAL_REST, MEAL_REST),
+        # A copied sentence, then the copied clause again in the next one.
+        (MEAL, "\u6211\u4eec\u70b9\u4e86\u7ea2\u70e7\u8089\u548c\u6e05\u6284\u8c46\u82d7\uff0c\u7ea2\u70e7\u8089\u6709\u70b9\u54b8\u3002" + MEAL_COPY, MEAL_REST),
+    ],
+    ids=["chinese-probe", "english", "chinese-two-clauses", "chinese-sentence-then-clause"],
+)
+def test_expand_insert_drops_a_clause_copied_from_the_sentence_before_it(client, body, reply, added):
+    r, _ = _expand(client, body, reply)
+
+    _assert_inserted(r, body, added)
+
+
+@pytest.mark.parametrize(
+    "body, reply, added",
+    [
+        # A sentence after the insert point, copied as a clause.
+        (LUNCH, "It felt like old times, we stayed till dark, and I was happy.",
+         " It felt like old times, and I was happy."),
+        # "I was happy, [after eating we walked a loop along the river, then
+        # home], so relaxing."
+        (MEAL, "\u6211\u5f88\u5f00\u5fc3\uff0c\u5403\u5b8c\u6cbf\u7740\u6cb3\u8d70\u4e86\u4e00\u5708\u624d\u56de\u5bb6\uff0c\u771f\u8212\u670d\u3002", "\u6211\u5f88\u5f00\u5fc3\uff0c\u771f\u8212\u670d\u3002"),
+        # A sentence before the selection: "[Had lunch with Xiaomei at a
+        # little place by the river today], I was happy."
+        (MEAL, "\u4eca\u5929\u548c\u5c0f\u7f8e\u5728\u6cb3\u8fb9\u7684\u5c0f\u9986\u5b50\u5403\u5348\u996d\uff0c\u6211\u5f88\u5f00\u5fc3\u3002", "\u6211\u5f88\u5f00\u5fc3\u3002"),
+    ],
+    ids=["english-tail-sentence", "chinese-tail-sentence", "chinese-earlier-sentence"],
+)
+def test_expand_insert_drops_a_copy_of_a_whole_sentence_of_the_block(client, body, reply, added):
+    r, _ = _expand(client, body, reply)
+
+    _assert_inserted(r, body, added)
+
+
+@pytest.mark.parametrize(
+    "body, reply",
+    [
+        # A copied clause, then one word ("sigh"): no sentence is left.
+        (MEAL, "\u7ea2\u70e7\u8089\u6709\u70b9\u54b8\uff0c\u5509\u3002"),
+        (VIEW, "The view from the top was huge, wow."),
+        # Copies only: the clause before the insert point, then a sentence
+        # after it.
+        (MEAL, "\u7ea2\u70e7\u8089\u6709\u70b9\u54b8\uff0c\u5403\u5b8c\u6cbf\u7740\u6cb3\u8d70\u4e86\u4e00\u5708\u624d\u56de\u5bb6\u3002"),
+    ],
+    ids=["chinese-one-word-left", "english-one-word-left", "chinese-copies-only"],
+)
+def test_expand_insert_with_nothing_but_copies_is_a_502_not_charged(client, monkeypatch, capsys, body, reply):
+    test_client, fake_llm = client
+    accounts = FakeAccounts()
+    accounts.install(monkeypatch)
+    fake_llm.reply_with(reply)
+
+    r = TestClient(test_client.app).post("/expand", json=body, headers=accounts.headers())
+
+    assert r.status_code == 502, r.text
+    assert r.json() == {"detail": "LLM reply added nothing to the note"}
+    assert accounts.statuses("expand") == ["failed"]
+    assert len(fake_llm.chat.completions.calls) == 1
+    assert "Expand: the model gave no addition" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "body, reply, added",
+    [
+        # Clauses that are a two-character name, a three-character word or a
+        # one-word name from the sentence before the insert point: too short
+        # to be a copy. ("Xiaomei, it had been a while since we ate together,
+        # I was happy." / "Lunch, I always look forward to it." / "Red-braised
+        # pork, I have always liked it.")
+        (ZH_LUNCH, "\u5c0f\u7f8e\uff0c\u597d\u4e45\u6ca1\u4e00\u8d77\u5403\u996d\u4e86\uff0c\u6211\u5f88\u5f00\u5fc3\u3002", "\u5c0f\u7f8e\uff0c\u597d\u4e45\u6ca1\u4e00\u8d77\u5403\u996d\u4e86\uff0c\u6211\u5f88\u5f00\u5fc3\u3002"),
+        (ZH_LUNCH, "\u5403\u5348\u996d\uff0c\u6211\u4e00\u76f4\u5f88\u671f\u5f85\u3002", "\u5403\u5348\u996d\uff0c\u6211\u4e00\u76f4\u5f88\u671f\u5f85\u3002"),
+        (MEAL, "\u7ea2\u70e7\u8089\uff0c\u6211\u4e00\u76f4\u5f88\u559c\u6b22\u3002", "\u7ea2\u70e7\u8089\uff0c\u6211\u4e00\u76f4\u5f88\u559c\u6b22\u3002"),
+        (LUNCH, "Mei, as always, made me laugh.", " Mei, as always, made me laugh."),
+        # The same words up to a word that only starts the same ("huger").
+        (VIEW, "The view from the top was huger than I hoped.", " The view from the top was huger than I hoped."),
+    ],
+    ids=["chinese-name", "chinese-three-characters", "chinese-dish", "english-name", "english-word-boundary"],
+)
+def test_expand_insert_keeps_short_shared_words_and_names(client, body, reply, added):
+    """Guard: only whole copied clauses go, and only from four Han or kana
+    characters, or two Latin words, up."""
+    r, _ = _expand(client, body, reply)
+
+    _assert_inserted(r, body, added)

@@ -160,9 +160,13 @@ without them each route behaves exactly as above, byte for byte, and
     or effects, and no action moved to someone else. The fact check reads
     the plain block with its own, stricter checker prompt, which also lists
     those (today's Expand keeps its checker). In the block's main language.
-    Sentences that repeat the note before the insert point or restate or
-    pre-empt the words after it are dropped (the same content-word checks
-    as above), and the FIRST two of the rest are kept. They end with an
+    Clauses copied word for word from the note go first: at the start,
+    any clause of the sentence before the insert point; anywhere, a whole
+    sentence of the block (from four Han or kana characters, or two Latin
+    words, so shared names stay). Then sentences that repeat the note
+    before the insert point or restate or pre-empt the words after it are
+    dropped (the same content-word checks as above), and the FIRST two of
+    the rest are kept. They end with an
     end mark, start with a capital after a sentence end when the writer
     uses capitals, and go on their own line after a line with no end mark
     or a list. The response adds `added`, the exact characters inserted:
