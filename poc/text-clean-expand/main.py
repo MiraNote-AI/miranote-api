@@ -18,7 +18,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field, StringConstraints
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 from dotenv import load_dotenv
 
 import ai_auth
@@ -80,6 +80,8 @@ MOOD_SYSTEM = (_PROMPT_DIR / "mood.txt").read_text(encoding="utf-8")
 # Added after the route's own prompt when /clean or /rewrite gets selected
 # words (#238).
 SELECTION_SYSTEM = (_PROMPT_DIR / "selection.txt").read_text(encoding="utf-8")
+# /expand's insert mode: sentences after selected words, mid-block (#238).
+EXPAND_INSERT_SYSTEM = (_PROMPT_DIR / "expand_insert.txt").read_text(encoding="utf-8")
 CLEAN_SELECTION_RULE = (
     "Fix only typos, spelling, punctuation and grammar inside the selection; "
     "keep every word that is already correct."
@@ -99,6 +101,9 @@ class CleanResponse(BaseModel):
 class ExpandResponse(BaseModel):
     original: str
     expanded: str
+    # Insert mode only (#238): the characters inserted between the block's
+    # head and tail. The route leaves the key out when it is None.
+    added: Optional[str] = None
 
 
 class PolishResponse(BaseModel):
@@ -136,6 +141,8 @@ def _tag_pattern(*names: str) -> "re.Pattern[str]":
 _REWRITE_TAG = _tag_pattern("request", "block", "context")
 # /clean and /rewrite with selected words: today's names and the three new ones.
 _SELECTION_TAG = _tag_pattern("request", "block", "context", "before", "after", "selection")
+# /expand's insert mode.
+_NOTE_TAG = _tag_pattern("note", "selected", "insert", "context")
 
 
 def _strip_tags(s: str, tag: "re.Pattern[str]" = _REWRITE_TAG) -> str:
@@ -172,6 +179,27 @@ class RewriteRequest(BaseModel):
     )
     before: Optional[str] = _side_field("before")
     after: Optional[str] = _side_field("after")
+
+
+class ExpandRequest(TextRequest):
+    """/expand's request (#238). With `before` / `after`, `text` is the
+    selected words, and before + text + after is the whole block. The app
+    finds the insert point and sends the start of `after` up to it as
+    `until_insert`; the server never looks for it."""
+
+    before: Optional[str] = _side_field("before")
+    after: Optional[str] = _side_field("after")
+    until_insert: str = Field(
+        "", max_length=SELECTION_SIDE_CAP, description="The start of `after`, up to the insert point"
+    )
+
+    @model_validator(mode="after")
+    def _until_insert_starts_after(self):
+        if self.after is None and self.until_insert:
+            raise ValueError("until_insert needs after")
+        if self.after is not None and not self.after.startswith(self.until_insert):
+            raise ValueError("until_insert must be the start of after")
+        return self
 
 
 class RewriteResponse(BaseModel):
@@ -440,6 +468,7 @@ async def call_llm(
     thinking_off: bool = False,
     any_chinese: bool = False,
     shape: Optional[Callable[[str], str]] = None,
+    grounding_note: Optional[str] = None,
 ) -> str:
     """Call the LLM; the reply must match the main language of
     `language_ref` (defaults to `user_text`): Chinese stays Chinese
@@ -447,7 +476,9 @@ async def call_llm(
     stays English. `any_chinese` is for /keywords (see _language_correction).
     `shape` turns each model reply into the part the route uses (/expand:
     the closing addition), before it is checked, so the checks and their
-    retries read that part only.
+    retries read that part only. The grounding check compares the reply
+    with `grounding_note` (defaults to `user_text`; /expand's insert mode
+    gives the plain block, without its tags).
 
     The model sometimes ignores these rules in the prompt, so violations are
     detected here and corrected with one explicit retry. If the retry
@@ -476,7 +507,7 @@ async def call_llm(
     # a fact-checker pass lists invented specifics, one rewrite removes them.
     # An empty reply has nothing to check.
     if grounding_check and reply:
-        violations = await _grounding_violations(user_text, reply)
+        violations = await _grounding_violations(user_text if grounding_note is None else grounding_note, reply)
         if violations:
             listed = "\n".join(f"- {v}" for v in violations)
             messages += [
@@ -716,6 +747,18 @@ def _restates(piece: tuple, unit: tuple, in_place: bool) -> bool:
     )
 
 
+def _sentence_units(text: str) -> List[tuple]:
+    """The sentences of `text`, line by line, each as (words, content
+    words), for _restates."""
+    units = []
+    for line in text.splitlines():
+        for sentence in _sentences(line):
+            words = _words(sentence)
+            if words:
+                units.append((words, _content(words)))
+    return units
+
+
 def _without_repeat(pieces: List[str], note: str) -> List[str]:
     """`pieces` (reply sentences) without the leading ones that are already
     in the note: all their words, three or more, in a row in the note as
@@ -725,12 +768,7 @@ def _without_repeat(pieces: List[str], note: str) -> List[str]:
     sentence in the place of the note's next one may restate it more
     loosely. Sharing only a frame ("It was ...", "We ... a lot") is not
     restating."""
-    units = []
-    for line in note.splitlines():
-        for sentence in _sentences(line):
-            words = _words(sentence)
-            if words:
-                units.append((words, _content(words)))
+    units = _sentence_units(note)
     note_run = " " + " ".join(_words(note)) + " "
     n = 0
     while n < len(pieces):
@@ -974,6 +1012,98 @@ def _selection_message(before: str, selection: str, after: str) -> str:
     )
 
 
+# -- Expand's insert mode: sentences after selected words, mid-block (#238) --
+
+
+def _without_tail_repeats(pieces: List[str], tail: str) -> List[str]:
+    """`pieces` (reply sentences) without the ones that restate or pre-empt
+    `tail`, the words after the insert point: all their words, three or
+    more, in a row in the tail (the last one may be cut short when the
+    sentence has no end mark); restating one of the tail's sentences
+    (_restates); or restating the tail's first sentence, the one they lead
+    into, in the looser in-place way. A last piece with no end mark that is
+    the start of the tail is an echo cut short."""
+    units = _sentence_units(tail)
+    tail_run = " " + " ".join(_words(tail)) + " "
+    kept = []
+    for i, text in enumerate(pieces):
+        words = _words(text)
+        if not words:
+            continue
+        piece = (words, _content(words))
+        ends = _ends_sentence(text)
+        run = " " + " ".join(words) + (" " if ends else "")
+        if (
+            (len(words) >= 3 and run in tail_run)
+            or any(_restates(piece, unit, False) for unit in units)
+            or (units and _restates(piece, units[0], True))
+            or (i == len(pieces) - 1 and not ends and tail_run.startswith(run))
+        ):
+            continue
+        kept.append(text)
+    return kept
+
+
+def _starts_with_capital(head: str) -> bool:
+    """The last sentence of `head` starts with a capital (an opening quote
+    or bracket aside)."""
+    lines = [line for line in head.splitlines() if line.strip()]
+    sentences = _sentences(lines[-1]) if lines else []
+    return bool(sentences) and sentences[-1].lstrip(" \t\"'(\u201c\u2018")[:1].isupper()
+
+
+def _insert_addition(head: str, reply: str, tail: str) -> str:
+    """The addition in a model reply to /expand's insert mode, or "" when
+    no letter or digit is left: the reply without what repeats the note so
+    far (as in _closing_addition) and without what restates or pre-empts
+    `tail`, cut to its FIRST EXPAND_MAX_SENTENCES sentences (they follow the
+    selected words; today's mode keeps the last ones, which close the note).
+    It ends with an end mark ("." or, in Chinese, U+3002), and after a head
+    that ends a sentence it starts with a capital when the writer's last
+    sentence does."""
+    pieces = _without_repeat(_sentences(_after_note(reply, head)), head)
+    pieces = _without_tail_repeats(pieces, tail)[:EXPAND_MAX_SENTENCES]
+    addition = "".join(pieces).strip().lstrip(_LEADING_MARKS)
+    if not any(ch.isalnum() for ch in addition):
+        return ""
+    zh = _join_language(head) == "zh"
+    last = addition.rstrip(_CLOSERS)[-1:]
+    if not last or last not in _END_MARKS + "\u2026":
+        addition += "\u3002" if zh else "."
+    if not zh and addition[:1].islower() and _ends_sentence(head) and _starts_with_capital(head):
+        addition = addition[0].upper() + addition[1:]
+    return addition
+
+
+def _join_insert(head: str, addition: str, tail: str) -> str:
+    """`added`: the exact characters between `head` and `tail`, which stay
+    byte for byte.
+    - Left: when the tail starts with a line break and the head's last line
+      has no end mark and is no list item, the addition goes on its own line
+      (the tail's own line break); nothing is added to the writer's line.
+      Otherwise _join_addition: a space after a sentence end (nothing in
+      Chinese), and after a list its own line.
+    - Right: one space when the tail starts right after it with no space,
+      outside Chinese ("river.The ducks"); otherwise the tail keeps its own
+      separator.
+    _carry_on and _finishes_note do not apply: the insert point is a
+    sentence, line or list end, never inside a sentence."""
+    lines = head.splitlines()
+    last_line = lines[-1] if lines else head
+    if (
+        tail.startswith(("\n", "\r"))
+        and not head.endswith(("\n", "\r"))
+        and not _ends_sentence(last_line)
+        and not _ends_in_list_item(head)
+    ):
+        middle = ("\r\n" if tail.startswith("\r\n") else tail[0]) + addition
+    else:
+        middle = _join_addition(head, addition)[len(head) :]
+    if tail and not tail[:1].isspace() and _join_language(head) != "zh":
+        middle += " "
+    return middle
+
+
 def _no_replacement() -> HTTPException:
     """The 502 for a reply that leaves nothing for the selected words (not
     charged)."""
@@ -1006,13 +1136,40 @@ async def clean_text(req: CleanRequest):
     return CleanResponse(original=req.text, cleaned=cleaned)
 
 
-@app.post("/expand", response_model=ExpandResponse)
-async def expand_text(req: TextRequest):
+@app.post("/expand", response_model=ExpandResponse, response_model_exclude_none=True)
+async def expand_text(req: ExpandRequest):
     """Finish the note: the note exactly as written, then one or two closing
-    sentences in the writer's voice (#132)."""
-    user_msg = req.text
-    if req.context:
-        user_msg = f"Context:\n{req.context}\n\nCurrent input:\n{req.text}"
+    sentences in the writer's voice (#132). With selected words (`before` /
+    `after`), one or two sentences about them at the insert point the app
+    sends, and `added` (#238)."""
+    if req.before is None and req.after is None:
+        return await _expand_note(req.text, req.context)
+    before, after = req.before or "", req.after or ""
+    tail = after[len(req.until_insert) :]
+    if not tail.strip():
+        # Only whitespace after the insert point: the selection is in the
+        # block's last sentence or reaches its end. That is today's Expand on
+        # the whole block, as if the app had sent {text: block}, #139's
+        # open-word join included.
+        return await _expand_note(before + req.text + after, req.context)
+    return await _expand_insert(before, req.text, req.until_insert, tail, req.context)
+
+
+def _no_addition() -> HTTPException:
+    """Empty, or the note repeated and nothing more. A 200 would show the
+    same words under Expand and charge a signed-in writer for nothing; a
+    502, like a failed grounded rewrite, is settled failed (not charged),
+    the app keeps the words and offers to try again, and a retry usually
+    brings an addition."""
+    print("Expand: the model gave no addition; answering 502")
+    return HTTPException(status_code=502, detail="LLM reply added nothing to the note")
+
+
+async def _expand_note(text: str, context: Optional[str]) -> ExpandResponse:
+    """Today's /expand: `text`, then a closing addition (#132)."""
+    user_msg = text
+    if context:
+        user_msg = f"Context:\n{context}\n\nCurrent input:\n{text}"
     # The model is asked for the addition only. Whatever it sends, the note
     # never comes from the model: a reply that repeats the note loses it,
     # and the two-sentence cut is the fence against novelizing (the prompt's
@@ -1023,20 +1180,50 @@ async def expand_text(req: TextRequest):
         EXPAND_SYSTEM,
         user_msg,
         max_tokens=2048,
-        language_ref=req.text,
+        language_ref=text,
         temperature=0.3,
         grounding_check=True,
-        shape=lambda reply: _closing_addition(req.text, reply),
+        shape=lambda reply: _closing_addition(text, reply),
     )
     if not addition:
-        # Empty, or the note repeated and nothing more. A 200 would show the
-        # same words under Expand and charge a signed-in writer for nothing;
-        # a 502, like a failed grounded rewrite, is settled failed (not
-        # charged), the app keeps the words and offers to try again, and a
-        # retry usually brings an addition.
-        print("Expand: the model gave no addition; answering 502")
-        raise HTTPException(status_code=502, detail="LLM reply added nothing to the note")
-    return ExpandResponse(original=req.text, expanded=_join_addition(req.text, addition))
+        raise _no_addition()
+    return ExpandResponse(original=text, expanded=_join_addition(text, addition))
+
+
+async def _expand_insert(
+    before: str, selected: str, until_insert: str, tail: str, context: Optional[str]
+) -> ExpandResponse:
+    """Insert mode: one or two sentences about the `selected` words, at the
+    insert point between head (before + selected + until_insert) and
+    `tail`. The writer's words stay byte for byte: expanded is head + added
+    + tail."""
+    head = before + selected + until_insert
+    block = head + tail
+    # The note and context are tagged data; our tag names are dropped from
+    # every field so none can close its section or move <insert/>.
+    data = lambda s: _strip_tags(s, _NOTE_TAG)  # noqa: E731
+    user_msg = (
+        f"<note>\n{data(before)}<selected>{data(selected)}</selected>"
+        f"{data(until_insert)}<insert/>{data(tail)}\n</note>"
+    )
+    if context:
+        user_msg += f"\n\n<context>\n{data(context)}\n</context>"
+    # The language and the facts are the whole block's: the check reads the
+    # plain block, not the tagged message.
+    addition = await call_llm(
+        EXPAND_INSERT_SYSTEM,
+        user_msg,
+        max_tokens=2048,
+        language_ref=block,
+        temperature=0.3,
+        grounding_check=True,
+        grounding_note=block,
+        shape=lambda reply: _insert_addition(head, reply, tail),
+    )
+    if not addition:
+        raise _no_addition()
+    added = _join_insert(head, addition, tail)
+    return ExpandResponse(original=block, expanded=head + added + tail, added=added)
 
 
 @app.post("/polish", response_model=PolishResponse)
