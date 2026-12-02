@@ -158,9 +158,16 @@ def run_turn(
     language_ref: Optional[str] = None,
     action_guard: Optional[ActionGuard] = None,
 ) -> ChatTurnResult:
+    # The turn works on a copy and stores it only once it has a reply
+    # (#142): a turn that raises -- a model or network error, a timeout --
+    # leaves the stored session as it was. The phone sends no history, only
+    # session_id and the message, and its Try again sends the same message
+    # again. A new session is created only then too: the error carries no
+    # session_id, so one made for a failed first turn could never be named.
     if session_id is None:
-        session_id = session_store.create(seed=[{"role": "system", "content": system_prompt}])
-    history = session_store.get(session_id)
+        history: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    else:
+        history = list(session_store.get(session_id))
     user_index = len(history)
     history.append({"role": "user", "content": user_message})
 
@@ -303,7 +310,10 @@ def run_turn(
         history.append({"role": "assistant", "content": reply})
 
     _trim_history(history, max_history)
-    session_store.replace(session_id, history)
+    if session_id is None:
+        session_id = session_store.create(seed=history)
+    else:
+        session_store.replace(session_id, history)
     return ChatTurnResult(session_id=session_id, reply=reply, tool_trace=trace)
 
 
