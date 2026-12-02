@@ -131,6 +131,20 @@ def test_an_empty_reply_is_a_502_and_leaves_the_session_unchanged(svc, mode):
     assert stored(sid) == before
 
 
+
+def test_a_reply_with_nothing_drawable_is_a_502_and_leaves_the_session_unchanged(svc):
+    # The route strips what no font can draw. A reply that is nothing else
+    # used to go out as a blank 200, which the app treats as a failure and
+    # offers Try again for, with the turn already stored.
+    chat, stored = svc
+    sid, before = _one_exchange(chat, stored, {})
+
+    r, _ = chat([_says(chr(0xE000) + chr(0xFFFD))], message="and then?", session_id=sid)
+
+    assert r.status_code == 502, r.text
+    assert r.json()["detail"] == "the model returned an empty reply"
+    assert stored(sid) == before
+
 def test_a_key_error_inside_the_turn_is_a_502_not_an_unknown_session(svc):
     # The app reads a 404 "unknown session_id" as "start a new session"
     # (miranote-ios#281): a KeyError from the model client must not end

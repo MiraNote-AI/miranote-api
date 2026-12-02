@@ -31,9 +31,11 @@ class ToolNotOffered(Exception):
 
 class EmptyReply(Exception):
     """run_turn raises this when the model's final reply is blank, after
-    its empty retries. Like any failed turn it stores nothing: the route
-    answers 502 so the app shows its retry card, and the retry must not
-    find this turn's message already in the session (#142)."""
+    its empty retries, or holds nothing drop_unrenderable keeps (the route
+    sends the app only what it keeps). Like any failed turn it stores
+    nothing: the route answers 502 so the app shows its retry card, and
+    the retry must not find this turn's message already in the session
+    (#142)."""
 
     def __init__(self):
         super().__init__("the model returned an empty reply")
@@ -334,7 +336,9 @@ def run_turn(
         reply = "(stopped: hit MAX_TOOL_ITERATIONS -- partial tool use, no final answer)"
         history.append({"role": "assistant", "content": reply})
 
-    if not reply.strip():
+    if not drop_unrenderable(reply):
+        # Blank, or nothing the route would leave in it: either way the
+        # app would get a blank bubble, which it treats as a failure.
         raise EmptyReply()
     _trim_history(history, max_history)
     if session_id is None:

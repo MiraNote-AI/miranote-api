@@ -840,6 +840,21 @@ def test_an_empty_reply_raises_and_stores_nothing():
     assert store.get(sid) == before
 
 
+
+def test_a_reply_with_nothing_drawable_is_empty_and_stores_nothing():
+    # drop_unrenderable would leave the app a blank bubble, which it treats
+    # as a failure and offers Try again for: the turn must not be stored.
+    from poc.chatbot.chat_loop import EmptyReply
+
+    store = SessionStore(ttl_seconds=60)
+    sid, before = _session_with_one_exchange(store)
+    bad_tokens = chr(0xE000) + chr(0xFFFD) + " "
+
+    with pytest.raises(EmptyReply):
+        _turn(FakeClient([_resp(_msg(content=bad_tokens))]), store, sid, "and then?")
+
+    assert store.get(sid) == before
+
 # -- Only the session lookup is an unknown session ---------------------------
 #
 # The route answers UnknownSession with 404 "unknown session_id", which the
