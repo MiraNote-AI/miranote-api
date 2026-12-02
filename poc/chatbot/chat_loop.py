@@ -29,6 +29,30 @@ class ToolNotOffered(Exception):
         super().__init__("unknown tool: " + name)
 
 
+class EmptyReply(Exception):
+    """run_turn raises this when the model's final reply is blank, after
+    its empty retries, or holds nothing drop_unrenderable keeps (the route
+    sends the app only what it keeps). Like any failed turn it stores
+    nothing: the route answers 502 so the app shows its retry card, and
+    the retry must not find this turn's message already in the session
+    (#142)."""
+
+    def __init__(self):
+        super().__init__("the model returned an empty reply")
+
+
+class UnknownSession(Exception):
+    """run_turn raises this when session_id names no stored session: one
+    never made, expired, or deleted while the turn ran. The route answers
+    this, and only this, with 404 "unknown session_id", which the app
+    reads as "start a new session" (miranote-ios#281). A KeyError from
+    anywhere else in the turn, such as the model client, is a failed turn
+    like any other error: a 502."""
+
+    def __init__(self, session_id: str):
+        super().__init__("unknown session_id: " + session_id)
+
+
 @dataclass
 class ActionGuard:
     """One corrective turn when the model ran `look_tool` and then
@@ -158,9 +182,19 @@ def run_turn(
     language_ref: Optional[str] = None,
     action_guard: Optional[ActionGuard] = None,
 ) -> ChatTurnResult:
+    # The turn works on a copy and stores it only once it has a reply
+    # (#142): a turn that raises -- a model or network error, a timeout --
+    # leaves the stored session as it was. The phone sends no history, only
+    # session_id and the message, and its Try again sends the same message
+    # again. A new session is created only then too: the error carries no
+    # session_id, so one made for a failed first turn could never be named.
     if session_id is None:
-        session_id = session_store.create(seed=[{"role": "system", "content": system_prompt}])
-    history = session_store.get(session_id)
+        history: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
+    else:
+        try:
+            history = list(session_store.get(session_id))
+        except KeyError:
+            raise UnknownSession(session_id) from None
     user_index = len(history)
     history.append({"role": "user", "content": user_message})
 
@@ -302,8 +336,18 @@ def run_turn(
         reply = "(stopped: hit MAX_TOOL_ITERATIONS -- partial tool use, no final answer)"
         history.append({"role": "assistant", "content": reply})
 
+    if not drop_unrenderable(reply):
+        # Blank, or nothing the route would leave in it: either way the
+        # app would get a blank bubble, which it treats as a failure.
+        raise EmptyReply()
     _trim_history(history, max_history)
-    session_store.replace(session_id, history)
+    if session_id is None:
+        session_id = session_store.create(seed=history)
+    else:
+        try:
+            session_store.replace(session_id, history)
+        except KeyError:
+            raise UnknownSession(session_id) from None
     return ChatTurnResult(session_id=session_id, reply=reply, tool_trace=trace)
 
 

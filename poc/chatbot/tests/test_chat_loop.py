@@ -1,6 +1,7 @@
 from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, Dict, List
+import copy
 import json
 
 import pytest
@@ -24,7 +25,10 @@ class FakeChatCompletions:
 
     def create(self, **kwargs):
         self.calls.append(kwargs)
-        return self._scripted.pop(0)
+        step = self._scripted.pop(0)
+        if isinstance(step, BaseException):
+            raise step  # a model or network error
+        return step
 
 
 class FakeClient:
@@ -694,3 +698,206 @@ def test_a_refused_call_answering_the_nudge_stays_in_the_trace():
         ("set_docs_root", '{"error": "unknown tool: set_docs_root"}'),
     ]
     assert store.get(result.session_id)[-1] == {"role": "assistant", "content": words}
+
+
+# -- A failed turn leaves the stored session as it was (#142) ---------------
+#
+# The phone sends no history, only session_id and the message, and the Home
+# chat's Try again (miranote-ios#274) sends the same message again.
+
+
+def _turn(client, store, session_id, message, **overrides):
+    kwargs = dict(
+        client=client, session_store=store, session_id=session_id,
+        user_message=message, model="fake",
+        tools=[{"type": "function", "function": {"name": "search_docs"}}],
+        tool_dispatcher=lambda name, args: {"ok": True},
+        max_iterations=6, max_history=40, system_prompt="sys",
+    )
+    kwargs.update(overrides)
+    return run_turn(**kwargs)
+
+
+def _session_with_one_exchange(store):
+    """A session holding one finished exchange, and a copy of what it holds."""
+    first = _turn(FakeClient([_resp(_msg(content="first answer"))]), store, None, "first question")
+    return first.session_id, copy.deepcopy(store.get(first.session_id))
+
+
+def _user_messages(history):
+    return [m["content"] for m in history if m.get("role") == "user"]
+
+
+def test_a_resend_after_a_failed_model_call_holds_the_message_once():
+    store = SessionStore(ttl_seconds=60)
+    sid, before = _session_with_one_exchange(store)
+
+    with pytest.raises(RuntimeError, match="upstream 503"):
+        _turn(FakeClient([RuntimeError("upstream 503")]), store, sid, "and then?")
+
+    # Try again: the same message, the same session_id.
+    client = FakeClient([_resp(_msg(content="second answer"))])
+    _turn(client, store, sid, "and then?")
+
+    assert _user_messages(client.chat.completions.calls[0]["messages"]) == ["first question", "and then?"]
+    assert _user_messages(store.get(sid)) == ["first question", "and then?"]
+    assert store.get(sid) == before + [
+        {"role": "user", "content": "and then?"},
+        {"role": "assistant", "content": "second answer"},
+    ]
+
+
+def test_a_failure_after_a_tool_round_leaves_no_tool_messages():
+    store = SessionStore(ttl_seconds=60)
+    sid, before = _session_with_one_exchange(store)
+    client = FakeClient([
+        _resp(_msg(tool_calls=[_tool_call("c1", "search_docs", {"query": "sea"})])),
+        RuntimeError("connection reset"),
+    ])
+
+    with pytest.raises(RuntimeError, match="connection reset"):
+        _turn(client, store, sid, "when was the sea trip?")
+
+    assert len(client.chat.completions.calls) == 2, "the tool round ran before the failure"
+    assert store.get(sid) == before
+
+
+class _CountingStore(SessionStore):
+    def __init__(self):
+        super().__init__(ttl_seconds=60)
+        self.created = 0
+
+    def create(self, seed):
+        self.created += 1
+        return super().create(seed)
+
+
+def test_a_failed_first_turn_creates_no_session():
+    # The 502 carries no session_id, so a session made for a failed first
+    # turn is one the phone can never name.
+    store = _CountingStore()
+    with pytest.raises(RuntimeError, match="upstream 503"):
+        _turn(FakeClient([RuntimeError("upstream 503")]), store, None, "hi")
+    assert store.created == 0
+
+
+def test_a_successful_turn_stores_the_message_tool_exchange_and_reply():
+    store = SessionStore(ttl_seconds=60)
+    sid, before = _session_with_one_exchange(store)
+    client = FakeClient([
+        _resp(_msg(tool_calls=[_tool_call("c1", "search_docs", {"query": "sea"})])),
+        _resp(_msg(content="On July 12.")),
+    ])
+
+    result = _turn(
+        client, store, sid, "when was the sea trip?",
+        tool_dispatcher=lambda name, args: [{"path": "sea.md"}],
+    )
+
+    assert result.session_id == sid
+    assert result.reply == "On July 12."
+    assert store.get(sid) == before + [
+        {"role": "user", "content": "when was the sea trip?"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "c1",
+                "type": "function",
+                "function": {"name": "search_docs", "arguments": json.dumps({"query": "sea"})},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "search_docs", "content": json.dumps([{"path": "sea.md"}])},
+        {"role": "assistant", "content": "On July 12."},
+    ]
+
+
+def test_a_successful_turn_still_trims_the_stored_history():
+    store = SessionStore(ttl_seconds=60)
+    sid, _ = _session_with_one_exchange(store)
+    _turn(FakeClient([_resp(_msg(content="second answer"))]), store, sid, "second question", max_history=3)
+    assert store.get(sid) == [
+        {"role": "system", "content": "sys"},
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second question"},
+        {"role": "assistant", "content": "second answer"},
+    ]
+
+
+def test_an_empty_reply_raises_and_stores_nothing():
+    # The route answers it with 502 so the app shows its retry card; the
+    # retry must not find this turn's message already in the session.
+    from poc.chatbot.chat_loop import EmptyReply
+
+    store = SessionStore(ttl_seconds=60)
+    sid, before = _session_with_one_exchange(store)
+    client = FakeClient([_resp(_msg(content="")), _resp(_msg(content=None)), _resp(_msg(content=" "))])
+
+    with pytest.raises(EmptyReply):
+        _turn(client, store, sid, "and then?")
+
+    assert len(client.chat.completions.calls) == 3, "two empty retries, as before"
+    assert store.get(sid) == before
+
+
+
+def test_a_reply_with_nothing_drawable_is_empty_and_stores_nothing():
+    # drop_unrenderable would leave the app a blank bubble, which it treats
+    # as a failure and offers Try again for: the turn must not be stored.
+    from poc.chatbot.chat_loop import EmptyReply
+
+    store = SessionStore(ttl_seconds=60)
+    sid, before = _session_with_one_exchange(store)
+    bad_tokens = chr(0xE000) + chr(0xFFFD) + " "
+
+    with pytest.raises(EmptyReply):
+        _turn(FakeClient([_resp(_msg(content=bad_tokens))]), store, sid, "and then?")
+
+    assert store.get(sid) == before
+
+# -- Only the session lookup is an unknown session ---------------------------
+#
+# The route answers UnknownSession with 404 "unknown session_id", which the
+# app reads as "start a new session" (miranote-ios#281).
+
+
+def test_an_unknown_session_id_raises_unknown_session():
+    from poc.chatbot.chat_loop import UnknownSession
+
+    client = FakeClient([])
+    with pytest.raises(UnknownSession):
+        _turn(client, SessionStore(ttl_seconds=60), "no-such-session", "hi")
+    assert client.chat.completions.calls == []
+
+
+def test_a_key_error_from_the_model_client_is_not_an_unknown_session():
+    from poc.chatbot.chat_loop import UnknownSession
+
+    store = SessionStore(ttl_seconds=60)
+    sid, before = _session_with_one_exchange(store)
+
+    with pytest.raises(KeyError) as raised:
+        _turn(FakeClient([KeyError("choices")]), store, sid, "and then?")
+
+    assert not isinstance(raised.value, UnknownSession)
+    assert store.get(sid) == before
+
+
+def test_a_session_deleted_during_the_turn_raises_unknown_session():
+    from poc.chatbot.chat_loop import UnknownSession
+
+    store = SessionStore(ttl_seconds=60)
+    sid, _ = _session_with_one_exchange(store)
+
+    def dispatcher(name, args):
+        store.delete(sid)  # DELETE /sessions/{sid} while the turn runs
+        return {"ok": True}
+
+    client = FakeClient([
+        _resp(_msg(tool_calls=[_tool_call("c1", "search_docs", {"query": "sea"})])),
+        _resp(_msg(content="done")),
+    ])
+    with pytest.raises(UnknownSession):
+        _turn(client, store, sid, "and then?", tool_dispatcher=dispatcher)
+    with pytest.raises(KeyError):
+        store.get(sid)  # not brought back
