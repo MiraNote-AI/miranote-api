@@ -39,6 +39,18 @@ class EmptyReply(Exception):
         super().__init__("the model returned an empty reply")
 
 
+class UnknownSession(Exception):
+    """run_turn raises this when session_id names no stored session: one
+    never made, expired, or deleted while the turn ran. The route answers
+    this, and only this, with 404 "unknown session_id", which the app
+    reads as "start a new session" (miranote-ios#281). A KeyError from
+    anywhere else in the turn, such as the model client, is a failed turn
+    like any other error: a 502."""
+
+    def __init__(self, session_id: str):
+        super().__init__("unknown session_id: " + session_id)
+
+
 @dataclass
 class ActionGuard:
     """One corrective turn when the model ran `look_tool` and then
@@ -177,7 +189,10 @@ def run_turn(
     if session_id is None:
         history: List[Dict[str, Any]] = [{"role": "system", "content": system_prompt}]
     else:
-        history = list(session_store.get(session_id))
+        try:
+            history = list(session_store.get(session_id))
+        except KeyError:
+            raise UnknownSession(session_id) from None
     user_index = len(history)
     history.append({"role": "user", "content": user_message})
 
@@ -325,7 +340,10 @@ def run_turn(
     if session_id is None:
         session_id = session_store.create(seed=history)
     else:
-        session_store.replace(session_id, history)
+        try:
+            session_store.replace(session_id, history)
+        except KeyError:
+            raise UnknownSession(session_id) from None
     return ChatTurnResult(session_id=session_id, reply=reply, tool_trace=trace)
 
 

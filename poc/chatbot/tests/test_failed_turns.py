@@ -129,3 +129,25 @@ def test_an_empty_reply_is_a_502_and_leaves_the_session_unchanged(svc, mode):
     assert r.json()["detail"] == "the model returned an empty reply"
     assert model.script == []
     assert stored(sid) == before
+
+
+def test_a_key_error_inside_the_turn_is_a_502_not_an_unknown_session(svc):
+    # The app reads a 404 "unknown session_id" as "start a new session"
+    # (miranote-ios#281): a KeyError from the model client must not end
+    # the conversation.
+    chat, stored = svc
+    sid, before = _one_exchange(chat, stored, {})
+
+    r, _ = chat([KeyError("choices")], message="and then?", session_id=sid)
+
+    assert r.status_code == 502, r.text
+    assert r.json()["detail"].startswith("chat failed")
+    assert stored(sid) == before
+
+
+def test_an_unknown_session_id_is_still_a_404(svc):
+    chat, _ = svc
+    r, model = chat([], message="hi", session_id="no-such-session")
+    assert r.status_code == 404, r.text
+    assert r.json()["detail"] == "unknown session_id"
+    assert model.requests == []

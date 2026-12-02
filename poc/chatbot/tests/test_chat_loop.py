@@ -838,3 +838,51 @@ def test_an_empty_reply_raises_and_stores_nothing():
 
     assert len(client.chat.completions.calls) == 3, "two empty retries, as before"
     assert store.get(sid) == before
+
+
+# -- Only the session lookup is an unknown session ---------------------------
+#
+# The route answers UnknownSession with 404 "unknown session_id", which the
+# app reads as "start a new session" (miranote-ios#281).
+
+
+def test_an_unknown_session_id_raises_unknown_session():
+    from poc.chatbot.chat_loop import UnknownSession
+
+    client = FakeClient([])
+    with pytest.raises(UnknownSession):
+        _turn(client, SessionStore(ttl_seconds=60), "no-such-session", "hi")
+    assert client.chat.completions.calls == []
+
+
+def test_a_key_error_from_the_model_client_is_not_an_unknown_session():
+    from poc.chatbot.chat_loop import UnknownSession
+
+    store = SessionStore(ttl_seconds=60)
+    sid, before = _session_with_one_exchange(store)
+
+    with pytest.raises(KeyError) as raised:
+        _turn(FakeClient([KeyError("choices")]), store, sid, "and then?")
+
+    assert not isinstance(raised.value, UnknownSession)
+    assert store.get(sid) == before
+
+
+def test_a_session_deleted_during_the_turn_raises_unknown_session():
+    from poc.chatbot.chat_loop import UnknownSession
+
+    store = SessionStore(ttl_seconds=60)
+    sid, _ = _session_with_one_exchange(store)
+
+    def dispatcher(name, args):
+        store.delete(sid)  # DELETE /sessions/{sid} while the turn runs
+        return {"ok": True}
+
+    client = FakeClient([
+        _resp(_msg(tool_calls=[_tool_call("c1", "search_docs", {"query": "sea"})])),
+        _resp(_msg(content="done")),
+    ])
+    with pytest.raises(UnknownSession):
+        _turn(client, store, sid, "and then?", tool_dispatcher=dispatcher)
+    with pytest.raises(KeyError):
+        store.get(sid)  # not brought back

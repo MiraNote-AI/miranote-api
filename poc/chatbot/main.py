@@ -23,7 +23,8 @@ from openai import OpenAI
 
 from poc.chatbot import canvas, journal, tools
 from poc.chatbot.chat_loop import (
-    ActionGuard, ChatTurnResult, EmptyReply, ToolNotOffered, drop_unrenderable, run_turn,
+    ActionGuard, ChatTurnResult, EmptyReply, ToolNotOffered, UnknownSession,
+    drop_unrenderable, run_turn,
 )
 from poc.chatbot.config import ChatbotConfig
 from poc.chatbot.image_client import ImageClient
@@ -279,7 +280,9 @@ async def chat(req: ChatRequest, request: Request):
             transient_prefix=transient_prefix,
             action_guard=action_guard,
         )
-    except KeyError:
+    except UnknownSession:
+        # Only the session lookup: the app starts a new session on this
+        # 404, so any other KeyError in the turn falls through to the 502.
         raise HTTPException(status_code=404, detail="unknown session_id")
     except EmptyReply as e:
         # Never hand the app a blank bubble; let it show its retry card.
