@@ -822,3 +822,19 @@ def test_a_successful_turn_still_trims_the_stored_history():
         {"role": "user", "content": "second question"},
         {"role": "assistant", "content": "second answer"},
     ]
+
+
+def test_an_empty_reply_raises_and_stores_nothing():
+    # The route answers it with 502 so the app shows its retry card; the
+    # retry must not find this turn's message already in the session.
+    from poc.chatbot.chat_loop import EmptyReply
+
+    store = SessionStore(ttl_seconds=60)
+    sid, before = _session_with_one_exchange(store)
+    client = FakeClient([_resp(_msg(content="")), _resp(_msg(content=None)), _resp(_msg(content=" "))])
+
+    with pytest.raises(EmptyReply):
+        _turn(client, store, sid, "and then?")
+
+    assert len(client.chat.completions.calls) == 3, "two empty retries, as before"
+    assert store.get(sid) == before

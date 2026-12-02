@@ -29,6 +29,16 @@ class ToolNotOffered(Exception):
         super().__init__("unknown tool: " + name)
 
 
+class EmptyReply(Exception):
+    """run_turn raises this when the model's final reply is blank, after
+    its empty retries. Like any failed turn it stores nothing: the route
+    answers 502 so the app shows its retry card, and the retry must not
+    find this turn's message already in the session (#142)."""
+
+    def __init__(self):
+        super().__init__("the model returned an empty reply")
+
+
 @dataclass
 class ActionGuard:
     """One corrective turn when the model ran `look_tool` and then
@@ -309,6 +319,8 @@ def run_turn(
         reply = "(stopped: hit MAX_TOOL_ITERATIONS -- partial tool use, no final answer)"
         history.append({"role": "assistant", "content": reply})
 
+    if not reply.strip():
+        raise EmptyReply()
     _trim_history(history, max_history)
     if session_id is None:
         session_id = session_store.create(seed=history)

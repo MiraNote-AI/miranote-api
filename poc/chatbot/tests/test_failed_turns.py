@@ -115,3 +115,17 @@ def test_try_again_after_a_502_sends_the_message_once(svc, mode):
     assert after[:len(before)] == before
     assert [m["role"] for m in after[len(before):]] == ["user", "assistant"]
     assert after[-1]["content"] == "second answer"
+
+
+@pytest.mark.parametrize("mode", MODES, ids=MODE_IDS)
+def test_an_empty_reply_is_a_502_and_leaves_the_session_unchanged(svc, mode):
+    chat, stored = svc
+    sid, before = _one_exchange(chat, stored, mode)
+
+    # run_turn asks twice more after an empty reply, then gives up.
+    r, model = chat([_says(""), _says(None), _says(" ")], message="and then?", session_id=sid, **mode)
+
+    assert r.status_code == 502, r.text
+    assert r.json()["detail"] == "the model returned an empty reply"
+    assert model.script == []
+    assert stored(sid) == before
