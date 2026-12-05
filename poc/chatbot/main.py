@@ -23,7 +23,8 @@ from openai import OpenAI
 
 from poc.chatbot import canvas, journal, tools
 from poc.chatbot.chat_loop import (
-    ActionGuard, ChatTurnResult, ToolNotOffered, drop_unrenderable, run_turn,
+    ActionGuard, ChatTurnResult, EmptyReply, ToolNotOffered, UnknownSession,
+    drop_unrenderable, run_turn,
 )
 from poc.chatbot.config import ChatbotConfig
 from poc.chatbot.image_client import ImageClient
@@ -279,13 +280,18 @@ async def chat(req: ChatRequest, request: Request):
             transient_prefix=transient_prefix,
             action_guard=action_guard,
         )
-    except KeyError:
+    except UnknownSession:
+        # Only the session lookup: the app starts a new session on this
+        # 404, so any other KeyError in the turn falls through to the 502.
         raise HTTPException(status_code=404, detail="unknown session_id")
+    except EmptyReply as e:
+        # Never hand the app a blank bubble; let it show its retry card.
+        # run_turn stored nothing, so the retry finds the session as it was.
+        raise HTTPException(status_code=502, detail=str(e))
     except Exception as e:  # noqa: BLE001 -- surface LLM/network errors
         raise HTTPException(status_code=502, detail=f"chat failed: {e}")
-    if not result.reply.strip():
-        # Never hand the app a blank bubble; let it show its retry card.
-        raise HTTPException(status_code=502, detail="the model returned an empty reply")
+    # run_turn stored the turn only because it ended in a reply, and from
+    # here the answer is always 200.
     return ChatResponse(
         session_id=result.session_id,
         reply=drop_unrenderable(result.reply),
