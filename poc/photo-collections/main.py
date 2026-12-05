@@ -284,7 +284,8 @@ async def _read_round_photos(form, numbers, limit: int) -> Optional[Dict[int, by
         if not filename or not hasattr(f, "read"):
             return None
         stem = PurePath(filename).stem
-        if not stem.isdigit() or int(stem) in images:
+        # ASCII only: "\u00b2".isdigit() is true but int() refuses it.
+        if not (stem.isascii() and stem.isdigit()) or int(stem) in images:
             return None
         data = await f.read(config.ROUND_MAX_BYTES + 1)
         await f.close()

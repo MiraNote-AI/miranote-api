@@ -174,6 +174,17 @@ def test_round1_rejects_unknown_photo_number(client):
                   files=_files(2)).status_code == 400
 
 
+@pytest.mark.parametrize("stem", ["\u00b2", "\u0663", "\uff13"])
+def test_round_photo_number_must_be_ascii_digits(client, stem):
+    # "\u00b2".isdigit() is true but int() refuses it: that was a 500. Arabic-
+    # Indic and full-width digits do convert; still not "3.jpg".
+    files = _files(2) + [("photos", (stem + ".jpg", jpeg(), "image/jpeg"))]
+    r = _post1(client, files=files)
+    assert r.status_code == 400 and r.json()["reason"] == "bad_request"
+    r = _post2(client, files=files)
+    assert r.status_code == 400 and r.json()["reason"] == "bad_request"
+
+
 def test_round1_rejects_oversized_image(client):
     assert _post1(client, files=_files(3, px=337)).status_code == 400
 
