@@ -101,6 +101,22 @@ def test_repeat_meta_rejects_null_mode(client):
     assert _submit(client, _repeat_meta(6, mode=None), _files(6)).status_code == 400
 
 
+@pytest.mark.parametrize("mode", ["nope", None, ""])
+def test_life_fragment_meta_with_another_mode_rejected(client, mode):
+    # A complete life-fragment meta, so only the mode can turn it away (the
+    # two tests above would also pass if an unknown mode fell through).
+    assert _submit(client, _meta(mode=mode)).status_code == 400
+
+
+def test_life_fragment_meta_with_its_own_mode_accepted(client, fake_model):
+    from tests.test_compose import _a_json, _b_json
+
+    fake_model.reply("a", _a_json()).reply("b", _b_json())
+    r = _submit(client, _meta(mode="life_fragment"))
+    assert r.status_code == 202
+    assert _poll(client, r.json()["job_id"]).json()["status"] == "ok"
+
+
 def test_repeat_a_skip_for_sensitive_reason_gives_sensitive():
     ids = ["P{}".format(i) for i in range(1, 7)]
     days = {pid: "2026-10-{:02d}".format(i) for i, pid in enumerate(ids, 1)}
