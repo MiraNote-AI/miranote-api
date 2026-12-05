@@ -69,6 +69,33 @@ def test_a_rejected_job_is_not_charged(client, fake_model, accounts):
     assert accounts.statuses("photo_push") == ["failed"]
 
 
+def submit_repeat(client, headers, n=6):
+    from tests.test_repeat_a import _files as repeat_files, _repeat_meta
+
+    return client.post("/collections/compose", data={"meta": json.dumps(_repeat_meta(n))},
+                       files=repeat_files(n), headers=headers)
+
+
+def test_a_repeat_compose_is_charged_once_as_a_photo_push(client, fake_model, accounts):
+    from tests.test_repeat_a import _a_repeat, _b_repeat
+
+    fake_model.reply("a", _a_repeat()).reply("b", _b_repeat())
+    r = submit_repeat(client, accounts.headers())
+    assert r.status_code == 202
+    assert _poll(client, r.json()["job_id"]).json()["status"] == "ok"
+    assert fake_model.count("a") == 1 and fake_model.count("b") == 1 and fake_model.count("c") == 1
+    assert accounts.statuses("photo_push") == ["ok"]
+
+
+def test_a_rejected_repeat_compose_is_not_charged(client, fake_model, accounts):
+    from tests.test_repeat_a import _a_repeat
+
+    fake_model.reply("a", _a_repeat(bad=("P1", "P2")))  # four days left: too_few_days
+    body = _poll(client, submit_repeat(client, accounts.headers()).json()["job_id"]).json()
+    assert (body["status"], body["reason"]) == ("rejected", "too_few_days")
+    assert accounts.statuses("photo_push") == ["failed"]
+
+
 def test_a_bad_request_is_not_charged(client, accounts):
     r = client.post("/collections/compose", data={"meta": "{}"}, headers=accounts.headers())
     assert r.status_code == 400

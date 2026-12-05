@@ -49,9 +49,21 @@ TEMPERATURE_A = 0.2
 TEMPERATURE_B = 0.7
 TEMPERATURE_C = 0.2
 
+# Repeat-theme round calls (r1 name clusters, r2 check push candidates, rs
+# spare): LLM_MODEL, thinking off, JSON object, short capped reply.
+ROUND_MAX_TOKENS = 1000
+TEMPERATURE_ROUND = 0.2
+ROUND_TIMEOUT = 45.0
+# Round photos arrive already small: 336 px on the long side, 200 KB each.
+ROUND_MAX_PX = 336
+ROUND_MAX_BYTES = 200 * 1024
+ROUND1_MAX_PHOTOS = 20
+ROUND2_MAX_PHOTOS = 15
+
 # The copy rules the memory was written under; the phone keys its AI cache
 # on it, so a change of rules never serves old copy (copy refine handoff 5.4).
 COPY_VERSION = "copy_v3"  # copy_v3: question refine 2026-11-05
+REPEAT_COPY_VERSION = "repeat_v2"  # repeat themes, decisions 2026-11-20 H1-H4; v2: 2026-11-26 device fixes
 
 # ---------- Prices (CNY per million tokens; thinking billed as output) ----------
 PRICE_INPUT_PER_M = 0.2
@@ -98,6 +110,10 @@ LLM_WORKERS = int(os.getenv("PHOTO_LLM_WORKERS") or 80)
 
 # ---------- Request limits ----------
 MAX_PHOTOS = 10
+# Repeat themes: photos sent for one push, and distinct days they must cover.
+REPEAT_MIN_PHOTOS = 5
+REPEAT_MAX_PHOTOS = 9
+REPEAT_MIN_DAYS = 5
 # The phone sends JPEGs of 768 px on the long side (ComposeSession.prepare).
 MAX_PHOTO_BYTES = 1 * 1024 * 1024
 MAX_PHOTO_PX = 1024

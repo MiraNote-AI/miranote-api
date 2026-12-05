@@ -32,7 +32,7 @@ class FakeModel:
     def __init__(self):
         self.calls: List[dict] = []
         self.unexpected: List[str] = []
-        self._script: Dict[str, list] = {"a": [], "b": [], "c": []}
+        self._script: Dict[str, list] = {"a": [], "b": [], "c": [], "r1": [], "r2": [], "rs": []}
         self._lock = threading.Lock()
         # Unscripted call C: every sentence grounded, every question grounded
         # and safe; a sentence mentions the cover when c_cover(text) is true.
@@ -40,6 +40,8 @@ class FakeModel:
         self.c_ungrounded: set = set()
         self.c_unsafe: set = set()
         self.c_not_fluent: set = set()
+        self.c_unnatural: set = set()
+        self.c_ominous: set = set()
 
     def reply(self, call: str, text: str, prompt_tokens: int = 1000,
               completion_tokens: int = 500, gate: Optional[threading.Event] = None):
@@ -88,7 +90,9 @@ class FakeModel:
         out = {
             "sentences": [{"id": i, "grounded": t not in self.c_ungrounded,
                            "mentions_cover": bool(self.c_cover(t)),
-                           "fluent": t not in self.c_not_fluent, "reason": ""}
+                           "fluent": t not in self.c_not_fluent,
+                           "natural": t not in self.c_unnatural,
+                           "ominous": t in self.c_ominous, "reason": ""}
                           for i, t in sentences],
             "questions": [{"id": i, "grounded": t not in self.c_ungrounded,
                            "safe": t not in self.c_unsafe, "reason": ""} for i, t in qs],
