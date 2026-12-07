@@ -96,6 +96,7 @@ def test_no_token_is_401_missing_token(client):
 
 def test_a_user_token_is_metered_and_settled_ok(client, fake):
     assert client.post("/expand", headers=fake.headers()).status_code == 200
+    fake.wait_for_settle("expand")
     assert fake.statuses("expand") == ["ok"]
     assert fake.settles[0]["cost_usd"] == ai_auth.COST_USD["expand"]
 
@@ -127,7 +128,8 @@ def test_a_slow_settle_does_not_delay_the_response(fake):
         elapsed = time.monotonic() - start
         assert r.status_code == 200
         assert elapsed < 0.5, elapsed
-        _wait_until(lambda: fake.statuses("expand") == ["ok"])
+        fake.wait_for_settle("expand")
+        assert fake.statuses("expand") == ["ok"]
 
 
 def test_a_failing_settle_does_not_fail_the_response_and_leaves_the_row_pending(fake, monkeypatch):
@@ -184,6 +186,7 @@ def test_over_cap_is_429_with_the_reset_time(client, fake):
 def test_a_failed_provider_call_is_not_charged(client, fake):
     assert client.post("/expand", params={"fail": True}, headers=fake.headers()).status_code == 502
     assert client.post("/expand", params={"crash": True}, headers=fake.headers()).status_code == 500
+    fake.wait_for_settle("expand")
     assert fake.statuses("expand") == ["failed", "failed"]
     assert fake.charged("expand") == 0
 
@@ -198,7 +201,9 @@ def test_a_retry_of_a_counted_request_is_409(client, fake):
 def test_a_retry_of_a_failed_request_runs_again(client, fake):
     headers = fake.headers()
     client.post("/expand", params={"fail": True}, headers=headers)
+    fake.wait_for_settle("expand")
     assert client.post("/expand", headers=headers).status_code == 200
+    fake.wait_for_settle("expand")
     assert fake.statuses("expand") == ["ok"]
 
 
@@ -286,6 +291,7 @@ def test_beta_always_path_keeps_the_beta_token_with_the_flag_off(client, fake, m
     assert client.post("/mood", headers=BETA).status_code == 200
     assert fake.rows == {}
     assert client.post("/mood", headers=fake.headers()).status_code == 200
+    fake.wait_for_settle("mood")
     assert fake.statuses("mood") == ["ok"]
 
 

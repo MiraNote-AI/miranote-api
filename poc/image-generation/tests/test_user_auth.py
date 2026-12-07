@@ -61,6 +61,7 @@ def border(http, headers, mode):
 def test_a_valid_user_token_is_served_and_charged(svc):
     http, gen, accounts = svc
     assert generate(http, accounts.headers()).status_code == 200
+    accounts.wait_for_settle("image_generate")
     assert accounts.statuses("image_generate") == ["ok"]
 
 
@@ -84,6 +85,7 @@ def test_a_failed_provider_call_is_not_charged(svc):
     http, gen, accounts = svc
     gen.fail = 502
     assert generate(http, accounts.headers()).status_code == 502
+    accounts.wait_for_settle("image_generate")
     assert accounts.statuses("image_generate") == ["failed"]
     gen.fail = 0
     assert generate(http, accounts.headers()).status_code == 200
@@ -94,6 +96,7 @@ def test_a_generate_past_its_deadline_is_not_charged(svc):
     http, gen, accounts = svc
     gen.fail = 504
     assert generate(http, accounts.headers()).status_code == 504
+    accounts.wait_for_settle("image_generate")
     assert accounts.statuses("image_generate") == ["failed"]
 
 
@@ -102,6 +105,7 @@ def test_ai_border_is_an_edit_and_outline_is_free(svc):
     assert border(http, accounts.headers(), "outline").status_code == 200
     assert accounts.rows == {}
     assert border(http, accounts.headers(), "ai_outline").status_code == 200
+    accounts.wait_for_settle("image_edit")
     assert accounts.statuses("image_edit") == ["ok"]
     r = border(http, accounts.headers(), "ai_outline")
     assert r.status_code == 429 and r.json()["feature"] == "image_edit"
@@ -111,6 +115,7 @@ def test_stylize_is_an_edit_and_a_rejected_image_is_not_charged(svc):
     http, gen, accounts = svc
     r = http.post("/stylize", files={"file": ("a.png", b"not an image")}, headers=accounts.headers())
     assert 400 <= r.status_code < 500
+    accounts.wait_for_settle("image_edit")
     assert accounts.statuses("image_edit") == ["failed"]
 
 

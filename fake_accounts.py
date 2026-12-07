@@ -68,6 +68,19 @@ class FakeAccounts:
     def statuses(self, feature: str) -> List[str]:
         return [r["status"] for r in self.rows.values() if r["feature"] == feature]
 
+    def wait_for_settle(self, feature: str, timeout: float = 2.0) -> None:
+        """Settles land after the response now (ai_auth, api #123): polls
+        until nothing for `feature` is still `pending`, for a test that
+        wants to read the ledger right after a request. A settle designed
+        to never land (accounts unreachable) must not be waited for with
+        this -- it would just time out."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if "pending" not in self.statuses(feature):
+                return
+            time.sleep(0.01)
+        raise AssertionError("settle for {} did not land within {}s".format(feature, timeout))
+
     # -- the service --------------------------------------------------------
 
     def install(self, monkeypatch) -> None:
