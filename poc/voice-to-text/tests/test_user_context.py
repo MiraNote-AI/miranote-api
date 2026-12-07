@@ -206,11 +206,58 @@ def test_funasr_gets_user_hotwords_and_fallback_gets_the_prompt(stub_emotion, mo
 
     r = _post(client, ctx, correct="false")
     assert r.json()["engine"] == "funasr"
-    assert calls[0]["hotwords"] == ["Alpha", "Beta", "Gamma"]   # deduped, lexicon first
+    assert calls[0]["hotwords"] == ["Gamma", "Alpha", "Beta"]   # correction target first, deduped
 
     r = _post(client, ctx, correct="false")                      # PC down -> Whisper
     assert r.json()["fallback_from"] == "funasr"
     assert "Alpha" in whisper.calls[-1]["initial_prompt"]
+
+
+# ---- ordering and caps for what biases the PC ----
+
+def test_asr_hotwords_order_is_corrections_then_lexicon_then_capped():
+    ctx = uc.parse_context(_ctx(
+        hotwords=["L1", "L2", "l1", "L3"],
+        corrections=[{"from": "a", "to": "C1"}, {"from": "b", "to": "L2"}]))
+    assert ctx.asr_hotwords() == ["C1", "L2", "L1", "L3"]
+    assert ctx.asr_hotwords(3) == ["C1", "L2", "L1"]
+    assert ctx.asr_hotwords(0) == []
+
+
+def test_only_the_head_biases_funasr_but_correction_gets_everything(stub_emotion, monkeypatch):
+    monkeypatch.setenv("BETA_TOKENS", "test-token")
+    monkeypatch.setenv("LLM_API_KEY", "fake")
+    monkeypatch.setenv("WHISPER_MODEL", "tiny")
+    monkeypatch.setenv("TRANSCRIBE_ENGINE", "funasr")
+    monkeypatch.setenv("STT_FUNASR_URL", "http://pc.example:8790")
+    monkeypatch.setenv("STT_FUNASR_TOKEN", "pc-token")
+    monkeypatch.setenv("STT_FUNASR_USER_HOTWORDS", "5")
+    main = load_voice_main()
+    assert main.STT_FUNASR_USER_HOTWORDS == 5
+    monkeypatch.setattr(main, "analyze_emotion", stub_emotion, raising=False)
+    sent, blocks = [], []
+    monkeypatch.setattr(main, "funasr_transcribe",
+                        lambda path, **kw: sent.append(kw["hotwords"]) or {"text": "hi"})
+
+    async def fake_correct(text, context_block=""):
+        blocks.append(context_block)
+        return "fixed", "ok"
+
+    monkeypatch.setattr(main, "correct_with_ai", fake_correct)
+    client = TestClient(main.app, headers={"Authorization": "Bearer test-token"})
+    lex = [f"lex{i}" for i in range(60)]
+    ctx = _ctx(hotwords=lex, corrections=[{"from": "x", "to": "Fix1"}, {"from": "y", "to": "Fix2"}])
+    assert _post(client, ctx).status_code == 200
+    assert sent[0] == ["Fix1", "Fix2", "lex0", "lex1", "lex2"]
+    assert "lex59" in blocks[0] and "x -> Fix1" in blocks[0] and "y -> Fix2" in blocks[0]
+
+
+def test_user_hotword_cap_defaults_to_50(monkeypatch):
+    monkeypatch.setenv("BETA_TOKENS", "test-token")
+    monkeypatch.delenv("STT_FUNASR_USER_HOTWORDS", raising=False)
+    import dotenv
+    monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)
+    assert load_voice_main().STT_FUNASR_USER_HOTWORDS == 50
 
 
 # ---- service-side merge (user first, defaults after, capped) ----
@@ -223,5 +270,8 @@ def test_service_merge_puts_user_words_first_and_caps(monkeypatch):
     svc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(svc)
     assert svc.merge_hotwords(["D1", "d2"], ["U1", "D1"]) == ["U1", "D1", "d2"]
-    user = [f"u{i}" for i in range(svc.MAX_HOTWORDS)]
-    assert svc.merge_hotwords(["D1"], user) == user
+    assert svc.MAX_HOTWORDS == 80
+    user = [f"u{i}" for i in range(50)]
+    merged = svc.merge_hotwords([f"d{i}" for i in range(60)], user)
+    assert merged[:50] == user and len(merged) == 80      # defaults fill to the cap
+    assert svc.merge_hotwords(["D1"], [f"u{i}" for i in range(200)]) == [f"u{i}" for i in range(80)]

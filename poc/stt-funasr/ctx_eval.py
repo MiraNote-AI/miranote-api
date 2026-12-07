@@ -137,7 +137,7 @@ def main():
             }
             ctx = user_context.parse_context(json.dumps(raw, ensure_ascii=False))
             contexts[r["id"]] = {"hotwords": ctx.hotwords, "corrections": ctx.corrections}
-            sent = ctx.asr_hotwords()
+            sent = ctx.asr_hotwords(int(os.getenv("STT_FUNASR_USER_HOTWORDS", "50")))
             got["user"][r["id"]] = transcribe(
                 args.url, headers, eval_dir / r["path"],
                 {"use_default_hotwords": "true", "hotwords": json.dumps(sent, ensure_ascii=False)})
@@ -151,16 +151,17 @@ def main():
     groups = [("real mix", lambda r: r["source"] == "real" and r["bucket"] == "mix"),
               ("real all", lambda r: r["source"] == "real"),
               ("synthetic mix", lambda r: r["source"] == "synthetic")]
-    lines = ["| set | mode | MER | EN-term recall | median s | n |", "|---|---|---|---|---|---|"]
+    lines = ["| set | mode | MER | EN-term recall | median s | p95 s | n |", "|---|---|---|---|---|---|---|"]
     for gname, pred in groups:
         items = [r for r in rows if pred(r)]
         for mode in ("none", "defaults", "user"):
             refs = [r["ref"] for r in items]
             hyps = [got[mode][r["id"]][0] for r in items]
             er, _ = score.error_rate(refs, hyps)
-            lat = statistics.median(got[mode][r["id"]][1] for r in items)
+            lats = sorted(got[mode][r["id"]][1] for r in items)
+            lat, p95 = statistics.median(lats), lats[min(len(lats) - 1, int(round(0.95 * (len(lats) - 1))))]
             lines.append(f"| {gname} | {mode} | {er * 100:.1f}% | "
-                         f"{score.latin_recall(refs, hyps) * 100:.0f}% | {lat:.2f} | {len(items)} |")
+                         f"{score.latin_recall(refs, hyps) * 100:.0f}% | {lat:.2f} | {p95:.2f} | {len(items)} |")
     report = "\n".join(lines)
     (out_dir / "summary.md").write_text(report + "\n", encoding="utf-8")
     print(report)

@@ -64,6 +64,7 @@ The first start downloads about 2 GB of weights into `HF_HOME`.
 | `STT_FUNASR_PORT` | `8790` | |
 | `STT_FUNASR_DEVICE` | `cuda:0` | |
 | `STT_FUNASR_HOTWORDS_FILE` | `hotwords.json` | |
+| `STT_FUNASR_MAX_HOTWORDS` | 80 | total hotwords per decode (caller's first, defaults fill); more is slower |
 | `STT_FUNASR_MAX_BYTES` | 32 MiB | upload ceiling |
 | `FFMPEG_BIN` | bundled imageio-ffmpeg | |
 

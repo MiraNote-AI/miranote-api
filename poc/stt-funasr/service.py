@@ -45,10 +45,11 @@ DEVICE = os.getenv("STT_FUNASR_DEVICE", "cuda:0")
 HOTWORDS_FILE = Path(os.getenv("STT_FUNASR_HOTWORDS_FILE", str(HERE / "hotwords.json")))
 MAX_BYTES = int(os.getenv("STT_FUNASR_MAX_BYTES", str(32 * 1024 * 1024)))
 # Total hotwords per decode (user's + shared defaults). Every word is prompt
-# tokens in front of the audio, so it is bounded. The backend sends up to 300
-# (200 lexicon + 100 correction targets); with the user's words first, the
-# defaults are what gets dropped when a user has a full lexicon.
-MAX_HOTWORDS = int(os.getenv("STT_FUNASR_MAX_HOTWORDS", "300"))
+# tokens in front of the audio, so it is bounded. Measured on the RTX 4060 with
+# 24 s clips: about 90 words decoded in 8 s, 80 in 3.0 s (same as defaults only).
+# The backend sends at most 50 user words; the user's words come first and the
+# defaults fill the room up to this cap.
+MAX_HOTWORDS = int(os.getenv("STT_FUNASR_MAX_HOTWORDS", "80"))
 
 _bearer = HTTPBearer(auto_error=False)
 _model = None

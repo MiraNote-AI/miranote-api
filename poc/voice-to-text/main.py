@@ -62,6 +62,11 @@ if TRANSCRIBE_ENGINE == "yanyi" and not YANYI_API_KEY:
 STT_FUNASR_URL = os.getenv("STT_FUNASR_URL", "").strip()
 STT_FUNASR_TOKEN = os.getenv("STT_FUNASR_TOKEN", "")
 STT_FUNASR_TIMEOUT = float(os.getenv("STT_FUNASR_TIMEOUT", "25"))
+# Every hotword is prompt in front of the audio and slows decoding (measured:
+# ~60 user terms took real-clip decoding from 3 s to 8 s), so only the head of
+# the user's list biases the PC. The full lexicon still reaches the text-only
+# correction prompt.
+STT_FUNASR_USER_HOTWORDS = int(os.getenv("STT_FUNASR_USER_HOTWORDS", "50"))
 if TRANSCRIBE_ENGINE == "funasr" and not (STT_FUNASR_URL and STT_FUNASR_TOKEN):
     raise ValueError(
         "TRANSCRIBE_ENGINE=funasr needs STT_FUNASR_URL and STT_FUNASR_TOKEN."
@@ -469,7 +474,7 @@ async def transcribe(
                     base_url=STT_FUNASR_URL,
                     token=STT_FUNASR_TOKEN,
                     timeout=STT_FUNASR_TIMEOUT,
-                    hotwords=user_ctx.asr_hotwords(),
+                    hotwords=user_ctx.asr_hotwords(STT_FUNASR_USER_HOTWORDS),
                 )
                 raw_text = payload["text"]
             except Exception as error:  # noqa: BLE001 -- never fail the user's request

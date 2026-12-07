@@ -141,7 +141,8 @@ string:
 ```
 
 - `hotwords`: the user's frequent names, places, brand words, and English words
-  that appear inside Chinese text. Most important first.
+  that appear inside Chinese text. Up to 200, **most important first**: only the
+  first ~50 bias decoding (see below), the whole list feeds the correction prompt.
 - `corrections`: pairs the user fixed by hand on earlier transcripts
   (`from` = what the engine heard, `to` = what they meant). Most recent or most
   repeated first.
@@ -165,9 +166,9 @@ Where it goes:
 
 | stage | use |
 |---|---|
-| `funasr` engine | `hotwords` plus the `to` side of each correction, deduped, sent to the PC ahead of its default hotwords (the PC caps the total at 300; its defaults are what gets dropped) |
+| `funasr` engine | at most `STT_FUNASR_USER_HOTWORDS` (default 50) terms: the `to` side of each correction first, then `hotwords` in the order sent, deduped. The PC puts them ahead of its default hotwords and fills up to its own total cap (`STT_FUNASR_MAX_HOTWORDS`, default 80). Every extra hotword slows decoding: about 90 terms took a 24 s clip from 3 s to 8 s |
 | Whisper (engine, or fallback when the PC is down) | the same terms as a short `initial_prompt` (at most 40 terms / 200 characters) |
-| LLM correction pass | the lexicon and the pairs are added to the prompt, with the instruction to fix a word only when it was misheard toward this vocabulary or these past corrections, and never to rewrite phrasing or style otherwise. The rest of the prompt is unchanged |
+| LLM correction pass | the full lexicon (all 200) and all pairs are added to the prompt, with the instruction to fix a word only when it was misheard toward this vocabulary or these past corrections, and never to rewrite phrasing or style otherwise. The rest of the prompt is unchanged |
 | `yanyi` engine | ignored |
 
 Example:

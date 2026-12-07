@@ -50,10 +50,12 @@ class UserContext:
     def counts(self) -> str:
         return f"hotwords={len(self.hotwords)} corrections={len(self.corrections)}"
 
-    def asr_hotwords(self) -> List[str]:
-        """Terms to bias an ASR engine toward: the lexicon, then the targets
-        of past corrections (they are words this user means), deduped."""
-        return _dedupe(self.hotwords + [to for _, to in self.corrections])
+    def asr_hotwords(self, limit: Optional[int] = None) -> List[str]:
+        """Terms to bias an ASR engine toward, best first, deduped: the targets
+        of past corrections (words this user demonstrably means), then the
+        lexicon in the order the client sent it. `limit` keeps the head."""
+        words = _dedupe([to for _, to in self.corrections] + self.hotwords)
+        return words if limit is None else words[:max(0, limit)]
 
     def whisper_prompt(self) -> str:
         """A short initial_prompt for Whisper, empty when there is nothing."""
