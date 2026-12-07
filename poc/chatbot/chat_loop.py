@@ -352,9 +352,23 @@ def run_turn(
 
 
 def _trim_history(history: List[Dict[str, Any]], max_history: int) -> None:
-    """Drop oldest non-system messages in pairs until we're under the cap."""
-    non_system = [i for i, m in enumerate(history) if m.get("role") != "system"]
-    while len(non_system) > max_history:
-        drop_idx = non_system[0]
-        del history[drop_idx]
-        non_system = [i for i, m in enumerate(history) if m.get("role") != "system"]
+    """Drop the oldest whole exchange -- a user message through everything
+    up to (but not including) the next user message -- until under the
+    cap. Dropping on these boundaries, instead of one message at a time,
+    means a tool call and its result always leave together: splitting
+    inside one leaves an assistant tool_calls message or a tool message
+    without its match, which the provider rejects on the next call (#144).
+    It also keeps the invariant that the stored history, after the system
+    message, starts with a user message. The newest exchange is never
+    dropped, even if it alone is over the cap (a turn with many tool
+    calls, or a small max_history): losing it would mean losing the turn
+    that was just answered."""
+    def non_system_count() -> int:
+        return sum(1 for m in history if m.get("role") != "system")
+
+    while non_system_count() > max_history:
+        user_indices = [i for i, m in enumerate(history) if m.get("role") == "user"]
+        if len(user_indices) < 2:
+            break
+        start, end = user_indices[0], user_indices[1]
+        del history[start:end]

@@ -816,12 +816,86 @@ def test_a_successful_turn_still_trims_the_stored_history():
     store = SessionStore(ttl_seconds=60)
     sid, _ = _session_with_one_exchange(store)
     _turn(FakeClient([_resp(_msg(content="second answer"))]), store, sid, "second question", max_history=3)
+    # The whole oldest exchange (user "first question" through its
+    # assistant reply) is dropped together, so the history starts right
+    # back up with a user message after the system message (#144).
     assert store.get(sid) == [
         {"role": "system", "content": "sys"},
-        {"role": "assistant", "content": "first answer"},
         {"role": "user", "content": "second question"},
         {"role": "assistant", "content": "second answer"},
     ]
+
+
+def test_trimming_never_splits_a_tool_exchange():
+    # Offline repro of #144: a cap that lands inside [assistant(tool_calls),
+    # tool, assistant] must drop the whole exchange, not just enough
+    # messages to land under the cap mid-exchange.
+    from poc.chatbot.chat_loop import _trim_history
+
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "u1"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "c1", "type": "function",
+                "function": {"name": "search_docs", "arguments": "{}"},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "search_docs", "content": "r1"},
+        {"role": "assistant", "content": "a1"},
+        {"role": "user", "content": "u2"},
+        {"role": "assistant", "content": "a2"},
+    ]
+
+    _trim_history(history, max_history=4)
+
+    assert history == [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "u2"},
+        {"role": "assistant", "content": "a2"},
+    ]
+    roles = [m["role"] for m in history]
+    assert "tool" not in roles, "a tool result must never be kept without its tool_calls message"
+
+
+def test_trimming_never_drops_the_newest_exchange_even_if_it_alone_is_over_cap():
+    # A single turn with several tool round trips can by itself be bigger
+    # than max_history. The old code (and a naive "drop the oldest whole
+    # exchange" fix) would still drop it, since it is the only exchange
+    # present -- losing the turn that was just answered. It must be kept
+    # in full even though the stored history stays over the cap.
+    from poc.chatbot.chat_loop import _trim_history
+
+    history = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "u1"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "c1", "type": "function",
+                "function": {"name": "search_docs", "arguments": "{}"},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c1", "name": "search_docs", "content": "r1"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": "c2", "type": "function",
+                "function": {"name": "search_docs", "arguments": "{}"},
+            }],
+        },
+        {"role": "tool", "tool_call_id": "c2", "name": "search_docs", "content": "r2"},
+        {"role": "assistant", "content": "a1"},
+    ]
+    before = copy.deepcopy(history)
+
+    _trim_history(history, max_history=3)
+
+    assert history == before
 
 
 def test_an_empty_reply_raises_and_stores_nothing():
