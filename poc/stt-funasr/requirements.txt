@@ -1,0 +1,15 @@
+# torch/torchaudio come from the CUDA index, see README.md.
+funasr==1.4.29
+transformers
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+imageio-ffmpeg>=0.5
+soundfile
+huggingface_hub
+# bench.py only
+jiwer
+cn2an
+opencc-python-reimplemented
+num2words
+requests
