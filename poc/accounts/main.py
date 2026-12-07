@@ -11,11 +11,13 @@ Server Notifications (subscriptions.py, Apple's side in appstore.py).
 Step 6: account deletion (DELETE /me in auth.py) and the purge and
 retention jobs (purge.py), run here a minute after start, then every
 hour. Step 8: taste events and their switch (taste.py), off unless
-TASTE_EVENTS_ENABLED=1.
+TASTE_EVENTS_ENABLED=1. api #41: the shared beta token reserves and is
+daily-capped too (/usage/reserve_beta, caps in budget.py).
 
     GET /health -> {"status", "db"}; 503 when the database does not answer
     /auth/*, /.well-known/jwks.json, /me, DELETE /me -> see auth.py
-    /usage/reserve, /usage/settle (internal), /me/usage -> see usage.py
+    /usage/reserve, /usage/reserve_beta, /usage/settle (internal),
+        /me/usage -> see usage.py
     /subscriptions/sync, /appstore/notifications -> see subscriptions.py
     /events, /me/preferences -> see taste.py
 """
@@ -99,9 +101,11 @@ async def lifespan(app: FastAPI):
     (Neon may be waking up); /health answers 503 until it is."""
     app.state.internal_secret = config.internal_secret()
     app.state.budgets = budget.from_env()
+    app.state.beta_caps = budget.beta_caps_from_env()
     app.state.taste_events_enabled = config.taste_events_enabled()
     # {} = no budget; so the log shows whether the kill switch is armed.
     log.info("daily budgets", extra={"budgets": {k: str(v) for k, v in sorted(app.state.budgets.items())}})
+    log.info("beta daily caps", extra={"beta_caps": dict(sorted(app.state.beta_caps.items()))})
     app.state.signer = tokens.Signer(config.signing_key_pem(), config.previous_public_key_pem())
     app.state.engine = db.create_engine(config.database_url())
     app.state.apple_keys = apple.AppleKeys(httpx.AsyncClient(timeout=5, transport=APPLE_TRANSPORT))

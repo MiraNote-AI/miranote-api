@@ -121,12 +121,14 @@ def test_beta_flag_off_rejects_the_beta_token(svc, monkeypatch):
 
 
 def test_mood_keeps_the_beta_token_with_the_flag_off(svc, monkeypatch):
-    """Until App Attest (design 6.5): signed-out /mood rides the beta token."""
+    """Until App Attest (design 6.5): signed-out /mood rides the beta token.
+    /mood is metered too (api #41): the beta_always exemption is only from
+    the sign-in requirement, not from the daily cap."""
     http, fake_llm, accounts = svc
     monkeypatch.setenv("ACCEPT_BETA_TOKENS", "0")
     fake_llm.reply_with("calm")
     assert http.post("/mood", json={"text": "a page"}, headers=BETA).status_code == 200
-    assert accounts.rows == {}
+    assert accounts.beta_charged("mood") == 1
 
 
 def test_signed_in_mood_is_metered(svc):

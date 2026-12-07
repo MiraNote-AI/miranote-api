@@ -1,9 +1,10 @@
 """The AI usage ledger (design 6.1, 6.2).
 
-    POST /usage/reserve  internal  {user_id, feature, request_id, units, model, cost_usd}
-    POST /usage/settle   internal  {request_id, status: ok|failed, cost_usd}
-    POST /usage/user     internal  {user_id} -> 200, or 401 once deleted
-    GET  /me/usage       app       remaining per feature and reset times
+    POST /usage/reserve       internal  {user_id, feature, request_id, units, model, cost_usd}
+    POST /usage/reserve_beta  internal  {feature, request_id, units, model, cost_usd}
+    POST /usage/settle        internal  {request_id, status: ok|failed, cost_usd}
+    POST /usage/user          internal  {user_id} -> 200, or 401 once deleted
+    GET  /me/usage            app       remaining per feature and reset times
 
 The AI services call reserve before a paid model call and settle after it.
 Reserve checks the cap and writes a `pending` row in one transaction that
@@ -12,6 +13,12 @@ take the last unit. A `failed` settle is not charged. A retried request_id
 runs again only when its row failed; a pending or ok one answers 409
 duplicate_request without a model call (design 6.1). A feature over its
 daily cost budget answers 503 service_paused for everyone (budget.py).
+
+reserve_beta is the same contract for the shared beta token (api #41):
+no user to lock or check, and a flat daily request cap per route
+(budget.BETA_DEVICE_KEY) instead of a signed-in user's plan cap. Its rows
+land in the same ledger, so the daily cost budget above counts beta spend
+too.
 
 The internal routes take `X-Internal-Secret` (ACCOUNTS_INTERNAL_SECRET) and
 are never reachable through the Cloudflare tunnel: the tunnel's ingress
@@ -73,6 +80,14 @@ class ReserveRequest(BaseModel):
     model: str = Field("", max_length=200)
     # The call's estimated cost, kept on the pending row until settle sets
     # the real one, so the daily budgets (budget.py) see calls in flight.
+    cost_usd: Decimal = Field(Decimal(0), ge=0)
+
+
+class ReserveBetaRequest(BaseModel):
+    feature: str
+    request_id: uuid.UUID
+    units: int = Field(1, ge=1, le=10)
+    model: str = Field("", max_length=200)
     cost_usd: Decimal = Field(Decimal(0), ge=0)
 
 
@@ -162,6 +177,59 @@ async def reserve(body: ReserveRequest, request: Request):
         "plan": plan,
         "remaining": cap.limit - used.used - body.units,
     }
+
+
+@router.post("/usage/reserve_beta", dependencies=[Depends(internal_caller)])
+async def reserve_beta(body: ReserveBetaRequest, request: Request):
+    """Like /usage/reserve, for the shared beta token: no user_id, so no
+    row to lock, and a flat daily cap per route (budget.beta_quota)
+    instead of a plan's rolling one -- there is no user to carry a plan."""
+    if body.feature not in quotas.METERED_FEATURES:
+        raise HTTPException(400, detail="unknown feature")
+    now = _now()
+    async with request.app.state.engine.begin() as conn:
+        existing = (
+            await conn.execute(select(ai_usage).where(ai_usage.c.request_id == body.request_id))
+        ).one_or_none()
+        if existing is not None:
+            if existing.device_key_id != budget.BETA_DEVICE_KEY or existing.feature != body.feature:
+                return JSONResponse({"reason": "request_id_conflict"}, status_code=409)
+            if existing.status != "failed":
+                return JSONResponse({"reason": "duplicate_request"}, status_code=409)
+
+        paused = await budget.paused(conn, body.feature, request.app.state.budgets, now)
+        if paused is not None:
+            return JSONResponse(paused, status_code=503)
+
+        quota = await budget.beta_quota(conn, body.feature, body.units, request.app.state.beta_caps, now)
+        if quota is not None:
+            log.info("beta quota reached", extra={"feature": body.feature})
+            return JSONResponse(quota, status_code=429)
+
+        row = dict(
+            units=body.units,
+            model=body.model,
+            environment="Production",
+            status="pending",
+            cost_usd=body.cost_usd,
+            created_at=now,
+            device_key_id=budget.BETA_DEVICE_KEY,
+        )
+        if existing is not None:
+            # A failed request retried with the same id: charge it afresh.
+            await conn.execute(update(ai_usage).where(ai_usage.c.request_id == body.request_id).values(**row))
+        else:
+            inserted = (
+                await conn.execute(
+                    pg_insert(ai_usage)
+                    .values(request_id=body.request_id, feature=body.feature, **row)
+                    .on_conflict_do_nothing(index_elements=[ai_usage.c.request_id])
+                    .returning(ai_usage.c.request_id)
+                )
+            ).scalar_one_or_none()
+            if inserted is None:
+                return JSONResponse({"reason": "request_id_conflict"}, status_code=409)
+    return {"request_id": str(body.request_id), "plan": "beta"}
 
 
 @router.post("/usage/user", dependencies=[Depends(internal_caller)])

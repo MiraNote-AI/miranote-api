@@ -71,10 +71,14 @@ class _Looks:
 @pytest.fixture
 def svc(monkeypatch, tmp_path):
     import beta_auth
+    from fake_accounts import FakeAccounts
 
     beta_auth._limiter._hits.clear()
     monkeypatch.setenv("BETA_TOKENS", "test-token")
     monkeypatch.delenv("ACCEPT_BETA_TOKENS", raising=False)
+    # /chat is metered (chat); the beta token now reserves against the
+    # accounts service too (api #41).
+    FakeAccounts().install(monkeypatch)
     # Put docs_root back after each test, so a failing run cannot leak
     # a moved root into the rest of the suite.
     monkeypatch.setattr(main.config, "docs_root", main.config.docs_root)

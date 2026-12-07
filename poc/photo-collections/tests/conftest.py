@@ -166,12 +166,17 @@ def load_main(fake_model, tmp_log, monkeypatch):
 
 
 @pytest.fixture
-def client(load_main, fake_model):
+def client(load_main, fake_model, monkeypatch):
     from fastapi.testclient import TestClient
 
     import beta_auth
+    from fake_accounts import FakeAccounts
 
     beta_auth._limiter._hits.clear()  # the gate's rate limit is per process
+    # /collections/compose is metered (photo_push); the beta token now
+    # reserves against the accounts service too (api #41), so these tests
+    # need a stand-in for it, same as the signed-in tests do.
+    FakeAccounts().install(monkeypatch)
     main = load_main()
     with TestClient(main.app, headers={"Authorization": "Bearer test-token"}) as c:
         c.main = main

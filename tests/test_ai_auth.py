@@ -214,8 +214,34 @@ def test_missing_internal_secret_fails_closed(client, fake, monkeypatch):
     assert r.status_code == 503 and fake.rows == {}
 
 
-def test_beta_token_is_accepted_by_default_and_not_metered(client, fake):
-    assert client.post("/expand", headers=BETA).status_code == 200
+def test_beta_token_on_a_metered_route_is_metered_and_settled_ok(client, fake):
+    """api #41: the shared beta token reserves and settles through
+    /usage/reserve_beta, landing in the same ledger as a signed-in call."""
+    assert client.post("/expand", headers=dict(BETA, **{"X-Request-ID": str(uuid.uuid4())})).status_code == 200
+    assert fake.statuses("expand") == ["ok"]
+    assert fake.beta_charged("expand") == 1
+
+
+def test_beta_token_over_its_daily_cap_is_429(client, fake):
+    fake.beta_caps["expand"] = 1
+    headers = {"Authorization": "Bearer beta-token", "X-Request-ID": str(uuid.uuid4())}
+    assert client.post("/expand", headers=headers).status_code == 200
+    r = client.post("/expand", headers={"Authorization": "Bearer beta-token", "X-Request-ID": str(uuid.uuid4())})
+    assert r.status_code == 429
+    assert r.json()["reason"] == "quota" and r.json()["plan"] == "beta" and r.json()["feature"] == "expand"
+    # A signed-in user keeps their own cap, unaffected by the beta bucket.
+    assert client.post("/expand", headers=fake.headers()).status_code == 200
+
+
+def test_beta_token_retried_request_id_is_409(client, fake):
+    headers = {"Authorization": "Bearer beta-token", "X-Request-ID": str(uuid.uuid4())}
+    assert client.post("/expand", headers=headers).status_code == 200
+    r = client.post("/expand", headers=headers)
+    assert r.status_code == 409 and r.json()["reason"] == "duplicate_request"
+
+
+def test_beta_token_on_an_unmetered_route_is_not_reserved(client, fake):
+    assert client.post("/free", headers=BETA).status_code == 200
     assert fake.rows == {}
 
 
@@ -227,18 +253,22 @@ def test_beta_flag_off_rejects_the_beta_token(client, fake, monkeypatch):
 
 
 def test_beta_always_path_keeps_the_beta_token_with_the_flag_off(client, fake, monkeypatch):
+    """/mood is metered too (api #41): the beta_always exemption is only
+    from the sign-in requirement, not from the daily cap."""
     monkeypatch.setenv("ACCEPT_BETA_TOKENS", "0")
-    assert client.post("/mood", headers=BETA).status_code == 200
-    assert fake.rows == {}
+    headers = {"Authorization": "Bearer beta-token", "X-Request-ID": str(uuid.uuid4())}
+    assert client.post("/mood", headers=headers).status_code == 200
+    assert fake.beta_charged("mood") == 1
     assert client.post("/mood", headers=fake.headers()).status_code == 200
-    assert fake.statuses("mood") == ["ok"]
+    assert fake.statuses("mood") == ["ok", "ok"]
 
 
 def test_without_pyjwt_the_gate_loads_and_the_beta_token_still_works():
     """The beta Mac's service venvs have no PyJWT until someone runs
     `pip install -r requirements.txt` after pulling. Every service imports
     ai_auth at load, so a missing PyJWT must not take the beta token down
-    with it; a signed-in call then fails closed."""
+    with it on an unmetered route; a signed-in call, or a metered beta call
+    that cannot reach accounts, then fails closed the same way."""
     script = textwrap.dedent(
         """
         import sys
@@ -254,18 +284,27 @@ def test_without_pyjwt_the_gate_loads_and_the_beta_token_still_works():
         async def expand():
             return {"ok": True}
 
+        @app.post("/free")
+        async def free():
+            return {"ok": True}
+
         ai_auth.install(app, metered={"/expand": ai_auth.Metered("expand")})
         client = TestClient(app)
-        beta = client.post("/expand", headers={"Authorization": "Bearer beta-token"})
+        beta_unmetered = client.post("/free", headers={"Authorization": "Bearer beta-token"})
+        beta_metered = client.post("/expand", headers={"Authorization": "Bearer beta-token"})
         user = client.post("/expand", headers={"Authorization": "Bearer eyJhbGciOiJFUzI1NiIsImtpZCI6ImsifQ.e30.c2ln"})
-        print(beta.status_code, user.status_code, user.json()["reason"])
+        print(
+            beta_unmetered.status_code,
+            beta_metered.status_code, beta_metered.json()["reason"],
+            user.status_code, user.json()["reason"],
+        )
         """
     )
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ, PYTHONPATH=str(root), BETA_TOKENS="beta-token")
     run = subprocess.run([sys.executable, "-c", script], cwd=str(root), env=env, capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stderr[-2000:]
-    assert run.stdout.split()[-3:] == ["200", "503", "accounts_unavailable"]
+    assert run.stdout.split()[-5:] == ["200", "503", "accounts_unavailable", "503", "accounts_unavailable"]
 
 
 def test_a_failed_jwks_refresh_is_not_retried_on_every_request(fake, monkeypatch):

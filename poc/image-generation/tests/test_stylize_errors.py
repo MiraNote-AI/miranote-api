@@ -21,6 +21,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import httpx
+import pytest
 from google import genai
 from google.genai import errors, types
 from PIL import Image
@@ -30,6 +31,15 @@ from stylize import stylizer
 from tests.test_fallback import RATE_LIMITED
 
 os.environ["BETA_TOKENS"] = "test-token"
+
+
+@pytest.fixture(autouse=True)
+def _beta_accounts(monkeypatch):
+    """/stylize is metered (image_edit); the beta token now reserves
+    against the accounts service too (api #41)."""
+    from fake_accounts import FakeAccounts
+
+    FakeAccounts().install(monkeypatch)
 
 
 def _png(size=(32, 32)) -> bytes:

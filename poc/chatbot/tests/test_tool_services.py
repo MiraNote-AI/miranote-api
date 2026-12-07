@@ -176,7 +176,7 @@ def test_a_writers_expand_and_polish_are_each_metered_as_expand(svc):
         _calls(_call("c2", "polish_text", {"text": "a note"})),
         _says("Done."),
     ], headers, notes=[])
-    assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok"}
+    assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok", "beta": False}
     assert accounts.statuses("expand") == ["ok", "ok"]
     assert {accounts.rows[r["X-Request-ID"]]["feature"] for r in reached} == {"expand"}
 
@@ -218,7 +218,7 @@ def test_a_signed_in_writers_look_reaches_describe_unmetered(svc):
     assert [r["Authorization"] for r in reached] == [headers["Authorization"]]
     assert uuid.UUID(reached[0]["X-Request-ID"]) != uuid.UUID(headers["X-Request-ID"])
     # /describe is not metered: the turn's own chat unit is the only row.
-    assert accounts.rows == {headers["X-Request-ID"]: {"feature": "chat", "status": "ok"}}
+    assert accounts.rows == {headers["X-Request-ID"]: {"feature": "chat", "status": "ok", "beta": False}}
 
 
 @pytest.fixture
@@ -230,6 +230,9 @@ def startup(monkeypatch):
     beta_auth._limiter._hits.clear()
     monkeypatch.setenv("BETA_TOKENS", "test-token")
     monkeypatch.delenv("ACCEPT_BETA_TOKENS", raising=False)
+    # /chat is metered (chat); the beta token now reserves against the
+    # accounts service too (api #41).
+    FakeAccounts().install(monkeypatch)
     # Put the tool sets back after the test: the startup check replaces them.
     monkeypatch.setattr(main, "TOOL_SETS", getattr(main, "TOOL_SETS", None), raising=False)
     checked = []

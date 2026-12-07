@@ -133,6 +133,17 @@ def test_ai_gate_reserves_at_its_cost_estimate(start, monkeypatch):
     assert row.cost_usd == budget.Decimal(str(ai_auth.COST_USD["image_generate"]))
 
 
+def test_a_beta_reserve_counts_toward_the_daily_budget(start, monkeypatch):
+    """The shared beta token reserves through /usage/reserve_beta too (api
+    #41), with no user_id -- the budget counts it like any other row."""
+    client = start(chat="0.001")
+    monkeypatch.setattr(ai_auth, "TRANSPORT", client._transport)
+    monkeypatch.setenv("ACCOUNTS_INTERNAL_SECRET", INTERNAL_SECRET)
+    assert ai_auth.reserve_beta("chat", uuid.uuid4(), "").status_code == 200
+    r = ai_auth.reserve_beta("chat", uuid.uuid4(), "")
+    assert r.status_code == 503 and r.json()["reason"] == "service_paused"
+
+
 def test_a_tripped_budget_logs_once(start, monkeypatch):
     logged = []
     monkeypatch.setattr(budget.log, "warning", lambda msg, extra: logged.append((msg, extra)))
@@ -165,10 +176,44 @@ def test_startup_logs_the_budgets_in_force(start, monkeypatch):
     assert [extra["budgets"] for msg, extra in logged if msg == "daily budgets"] == [{"chat": "1.5", "total": "20"}]
 
 
+def test_startup_logs_the_beta_caps_in_force(start, monkeypatch):
+    logged = []
+    monkeypatch.setattr(main.log, "info", lambda msg, extra=None: logged.append((msg, extra)))
+    monkeypatch.setenv("BETA_DAILY_CAP_CHAT", "7")
+    start()
+    caps = [extra["beta_caps"] for msg, extra in logged if msg == "beta daily caps"]
+    assert caps and caps[0]["chat"] == 7
+
+
 def test_an_empty_budget_is_unset(monkeypatch):
     monkeypatch.setenv("ACCOUNTS_DAILY_BUDGET_USD_CHAT", " ")
     monkeypatch.setenv("ACCOUNTS_DAILY_BUDGET_USD", "20")
     assert budget.from_env() == {"total": budget.Decimal("20")}
+
+
+def test_beta_caps_default_when_unset(monkeypatch):
+    for name in [n for n in os.environ if n.startswith(budget.BETA_CAP_ENV_PREFIX)]:
+        monkeypatch.delenv(name)
+    assert budget.beta_caps_from_env() == budget._DEFAULT_BETA_CAPS
+
+
+def test_beta_cap_override_and_zero(monkeypatch):
+    monkeypatch.setenv("BETA_DAILY_CAP_CHAT", "7")
+    monkeypatch.setenv("BETA_DAILY_CAP_MOOD", "0")
+    caps = budget.beta_caps_from_env()
+    assert caps["chat"] == 7 and caps["mood"] == 0
+    assert caps["expand"] == budget._DEFAULT_BETA_CAPS["expand"]
+
+
+@pytest.mark.parametrize("name, value", [
+    ("BETA_DAILY_CAP_CHAT", "five"),
+    ("BETA_DAILY_CAP_CHAT", "-1"),
+    ("BETA_DAILY_CAP_CHAT", "1.5"),
+])
+def test_a_malformed_beta_cap_stops_startup(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError, match=name):
+        budget.beta_caps_from_env()
 
 
 def test_cli_prints_todays_spend(clean_db, monkeypatch, capsys):

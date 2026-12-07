@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import httpx
+import pytest
 from fastapi import HTTPException
 from google.genai.types import FinishReason
 
@@ -27,6 +28,15 @@ import main
 from tests.gemini_path import serving_gemini
 
 os.environ.setdefault("BETA_TOKENS", "test-token")
+
+
+@pytest.fixture(autouse=True)
+def _beta_accounts(monkeypatch):
+    """/generate is metered (image_generate); the beta token now reserves
+    against the accounts service too (api #41)."""
+    from fake_accounts import FakeAccounts
+
+    FakeAccounts().install(monkeypatch)
 
 
 def _empty(finish_reason=FinishReason.STOP):

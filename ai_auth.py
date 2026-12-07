@@ -13,9 +13,12 @@ Replaces beta_auth.install on every AI service. A request carries
   exists (/usage/user, one primary-key read), so a deleted account is cut
   off at once there too (design 3.2, 6.1); or
 - the shared beta token (beta_auth), accepted while ACCEPT_BETA_TOKENS is on
-  (default) so TestFlight builds without sign-in keep working. Not metered;
-  beta_auth's rate limit still applies. Paths in `beta_always` take it even
-  with the flag off (/mood, until App Attest lands: design 6.5).
+  (default) so TestFlight builds without sign-in keep working. A metered
+  route reserves and settles the same way, through /usage/reserve_beta: no
+  per-caller identity, so one daily cap per route covers every beta caller
+  together (api #41). beta_auth's rate limit still applies on top. Paths in
+  `beta_always` take it even with the flag off (/mood, until App Attest
+  lands: design 6.5).
 
 Fail closed: when the accounts service cannot be reached for a signed-in
 call (or its keys were never fetched), the answer is 503
@@ -227,6 +230,33 @@ def reserve(user_id: uuid.UUID, feature: str, request_id: uuid.UUID, model: str)
     return response
 
 
+def reserve_beta(feature: str, request_id: uuid.UUID, model: str) -> httpx.Response:
+    """Like reserve(), for the shared beta token (api #41): no user_id, a
+    429 quota means the route's daily beta cap, not a plan's. The accounts
+    service's answer: 200 reserved, 409 duplicate or conflicting
+    request_id, 429 quota, 503 service_paused. Raises AccountsUnavailable
+    for anything else."""
+    try:
+        with _client() as client:
+            response = client.post(
+                "/usage/reserve_beta",
+                headers=_internal_headers(),
+                json={
+                    "feature": feature,
+                    "request_id": str(request_id),
+                    "model": model,
+                    "cost_usd": COST_USD[feature],
+                },
+            )
+    except httpx.HTTPError as exc:
+        raise AccountsUnavailable(type(exc).__name__)
+    if response.status_code == 503 and _reason(response) == "service_paused":
+        return response
+    if response.status_code not in (200, 409, 429):
+        raise AccountsUnavailable("reserve_beta answered {}".format(response.status_code))
+    return response
+
+
 def user_exists(user_id: uuid.UUID) -> bool:
     """Whether the accounts service still knows this user: False once
     DELETE /me has marked the account. By id with the internal secret, not
@@ -309,6 +339,23 @@ def _request_id(header: Optional[str]) -> uuid.UUID:
         return uuid.uuid4()
 
 
+async def _serve_metered(request, call_next, request_id: uuid.UUID, feature: str):
+    """Run the handler under a reserved ticket and settle it: `ok` on a 2xx
+    answer, `failed` otherwise, unless the handler already took the ticket
+    to settle later itself (take_ticket)."""
+    ticket = Ticket(request_id, feature)
+    request.state.ai_ticket = ticket
+    try:
+        response = await call_next(request)
+    except Exception:
+        await asyncio.to_thread(ticket.settle, False)
+        raise
+    ok = 200 <= response.status_code < 300
+    if not (ok and ticket.taken):
+        await asyncio.to_thread(ticket.settle, ok)
+    return response
+
+
 def install(
     app,
     metered: Optional[Mapping[str, Metered]] = None,
@@ -335,7 +382,22 @@ def install(
                 return _reject(401, "invalid_token", "the beta token is no longer accepted; sign in")
             if not beta_auth._limiter.allow(token):
                 return JSONResponse({"detail": "beta rate limit exceeded"}, status_code=429)
-            return await call_next(request)
+
+            spec = metered.get(path)
+            if spec is None or request.method != "POST" or (spec.applies is not None and not spec.applies(request)):
+                return await call_next(request)
+
+            # Every beta caller shares one bucket per route (api #41): no
+            # per-caller identity to check or lock, just a flat daily cap.
+            request_id = _request_id(request.headers.get("X-Request-ID"))
+            try:
+                answer = await asyncio.to_thread(reserve_beta, spec.feature, request_id, spec.model)
+            except AccountsUnavailable as exc:
+                log.warning("beta reserve unavailable: %s", exc)
+                return _reject(503, "accounts_unavailable", "sign-in service unavailable, try again shortly")
+            if answer.status_code in (409, 429, 503):
+                return JSONResponse(answer.json(), status_code=answer.status_code)
+            return await _serve_metered(request, call_next, request_id, spec.feature)
 
         try:
             user_id = await asyncio.to_thread(verify_access_token, token)
@@ -374,17 +436,7 @@ def install(
         if answer.status_code in (409, 429, 503):
             return JSONResponse(answer.json(), status_code=answer.status_code)
 
-        ticket = Ticket(request_id, spec.feature)
-        request.state.ai_ticket = ticket
-        try:
-            response = await call_next(request)
-        except Exception:
-            await asyncio.to_thread(ticket.settle, False)
-            raise
-        ok = 200 <= response.status_code < 300
-        if not (ok and ticket.taken):
-            await asyncio.to_thread(ticket.settle, ok)
-        return response
+        return await _serve_metered(request, call_next, request_id, spec.feature)
 
     if jwt is None:
         print("[ai_auth] WARNING: PyJWT[crypto] is not installed -- signed-in calls will "

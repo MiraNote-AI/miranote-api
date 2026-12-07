@@ -21,8 +21,19 @@ from typing import List
 from unittest import mock
 
 import httpx
+import pytest
 
 import main
+
+
+@pytest.fixture(autouse=True)
+def _beta_accounts(monkeypatch):
+    """/generate is metered (image_generate); the beta token now reserves
+    against the accounts service too (api #41). An autouse fixture applies
+    to the unittest.IsolatedAsyncioTestCase below as well."""
+    from fake_accounts import FakeAccounts
+
+    FakeAccounts().install(monkeypatch)
 
 
 BLOCKING_SECONDS = 0.4

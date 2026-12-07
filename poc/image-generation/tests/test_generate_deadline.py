@@ -26,6 +26,7 @@ from contextlib import redirect_stdout
 from unittest import mock
 
 import httpx
+import pytest
 import requests
 import urllib3
 
@@ -35,6 +36,15 @@ from generate import dashscope_text, http_client
 
 os.environ.setdefault("BETA_TOKENS", "test-token")
 os.environ.setdefault("DASHSCOPE_API_KEY", "test-key")
+
+
+@pytest.fixture(autouse=True)
+def _beta_accounts(monkeypatch):
+    """/generate is metered (image_generate); the beta token now reserves
+    against the accounts service too (api #41)."""
+    from fake_accounts import FakeAccounts
+
+    FakeAccounts().install(monkeypatch)
 
 
 def _response(status: int, body: dict | None = None) -> mock.Mock:
