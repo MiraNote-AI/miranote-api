@@ -49,8 +49,9 @@ so it works offline once the page is loaded.
 
 ## Transcription engine
 
-`/transcribe` is served by one of two engines, chosen at startup with
-`TRANSCRIBE_ENGINE`:
+`/transcribe` is served by one of three engines (`whisper`, `yanyi`, `funasr`),
+chosen at startup with `TRANSCRIBE_ENGINE`; the table compares the first two,
+`funasr` is described under "Using the self-hosted Fun-ASR service":
 
 | | `whisper` (default) | `yanyi` |
 |---|---|---|
@@ -97,6 +98,31 @@ The key is a **partner** key: it authorises `/v1/transcribe` and nothing else,
 so the `/v1/user/*` quota endpoints answer `token_invalid`. There is no way to
 read remaining budget from here; an exhausted account first shows up as a 402
 with detail `budget_exhausted`.
+
+### Using the self-hosted Fun-ASR service
+
+```bash
+TRANSCRIBE_ENGINE=funasr
+STT_FUNASR_URL=http://100.90.84.34:8790
+STT_FUNASR_TOKEN=<token configured on the GPU PC>
+STT_FUNASR_TIMEOUT=25
+```
+
+Fun-ASR-Nano runs on a GPU PC reached over the tailnet; see `../stt-funasr/`.
+It handles zh/en code-switching and the PC's shared hotword list. The raw
+transcript goes through the same LLM correction pass as Whisper's
+(`correct=false` skips it).
+
+The PC can be off, so **any** failure (timeout, refused, bad token, 5xx,
+malformed body) is logged and that request is answered by local Whisper
+instead. The user's request never fails because the PC is down. Whisper is
+therefore preloaded in this mode too, and the response says what happened:
+`engine` is `whisper` and `fallback_from` is `"funasr"` on a fallback, while
+`fallback_from` is `null` otherwise. `GET /health` reports `funasr:
+ok|unreachable|unconfigured`, probed once at startup. The service refuses to
+start with `funasr` selected and no URL or token. Self-hosted calls are not
+cost-capped; the existing access-token gate in front of `/transcribe` is
+unchanged.
 
 ## LLM configuration
 
