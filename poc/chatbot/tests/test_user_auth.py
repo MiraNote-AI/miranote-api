@@ -43,7 +43,11 @@ def svc(monkeypatch):
     monkeypatch.setattr(main, "run_turn", turn)
     accounts = FakeAccounts(caps={"chat": 1})
     accounts.install(monkeypatch)
-    return TestClient(main.app), turn, accounts
+    # Persistent portal (`with ... as c`): a bare TestClient tears down its
+    # event loop after every request, cancelling the gate's background
+    # settle before it lands (ai_auth._settle_in_background).
+    with TestClient(main.app) as c:
+        yield c, turn, accounts
 
 
 def chat(http, headers):

@@ -20,7 +20,11 @@ def svc(client, monkeypatch):
     accounts = FakeAccounts(caps={"expand": 1, "mood": 1})
     accounts.install(monkeypatch)
     monkeypatch.delenv("ACCEPT_BETA_TOKENS", raising=False)
-    return TestClient(beta_client.app), fake_llm, accounts
+    # A separate client over the same app, without beta_client's default
+    # beta Authorization header, so a call can go out with no token at
+    # all. Persistent portal for the same reason as the `client` fixture.
+    with TestClient(beta_client.app) as c:
+        yield c, fake_llm, accounts
 
 
 def test_a_valid_user_token_is_served_and_charged(svc):

@@ -79,7 +79,15 @@ def fake(monkeypatch):
 
 @pytest.fixture
 def client(fake):
-    return TestClient(_app(), raise_server_exceptions=False)
+    """A persistent-portal TestClient (entered via `with`): a bare
+    `TestClient(app)` tears down its event loop after every single request,
+    which cancels the background settle `ai_auth` schedules with
+    `asyncio.create_task` before it lands. A real, long-running service
+    keeps one event loop for its whole lifetime, so that cancellation is a
+    harness quirk, not something production does -- this fixture matches
+    production instead of the harness default."""
+    with TestClient(_app(), raise_server_exceptions=False) as c:
+        yield c
 
 
 BETA = {"Authorization": "Bearer beta-token"}
@@ -110,35 +118,25 @@ def _wait_until(predicate, timeout=2.0):
     raise AssertionError("condition not met within {}s".format(timeout))
 
 
-def test_a_slow_settle_does_not_delay_the_response(fake):
+def test_a_slow_settle_does_not_delay_the_response(client, fake):
     """api #123 (#112 follow-up): settle used to sit on the response path,
     so a 1 s settle made the answer 1 s slower. It no longer does; the
-    ledger still ends up correct once the background settle lands.
-
-    Needs the TestClient's persistent portal (`with ... as client`), not
-    the plain `client` fixture: a short-lived per-request portal tears
-    down its event loop by waiting for every task on it, our background
-    settle included, which would hide the very delay this test checks
-    for -- a harness quirk, not something a real, long-running service
-    (one event loop for its whole lifetime) does."""
+    ledger still ends up correct once the background settle lands."""
     fake.settle_delay = 0.5
-    with TestClient(_app(), raise_server_exceptions=False) as client:
-        start = time.monotonic()
-        r = client.post("/expand", headers=fake.headers())
-        elapsed = time.monotonic() - start
-        assert r.status_code == 200
-        assert elapsed < 0.5, elapsed
-        fake.wait_for_settle("expand")
-        assert fake.statuses("expand") == ["ok"]
+    start = time.monotonic()
+    r = client.post("/expand", headers=fake.headers())
+    elapsed = time.monotonic() - start
+    assert r.status_code == 200
+    assert elapsed < 0.5, elapsed
+    fake.wait_for_settle("expand")
+    assert fake.statuses("expand") == ["ok"]
 
 
-def test_a_failing_settle_does_not_fail_the_response_and_leaves_the_row_pending(fake, monkeypatch):
+def test_a_failing_settle_does_not_fail_the_response_and_leaves_the_row_pending(client, fake, monkeypatch):
     """A settle that cannot reach accounts (a network blip after reserve)
     never surfaces to the caller: the response is still the handler's own
     answer, and the row stays pending -- still counted, never lost or
-    double counted (settle() never raises; see its docstring). Uses the
-    persistent-portal TestClient for the same reason as the slow-settle
-    test above."""
+    double counted (settle() never raises; see its docstring)."""
     attempts = []
     handle = fake.handle
 
@@ -149,11 +147,10 @@ def test_a_failing_settle_does_not_fail_the_response_and_leaves_the_row_pending(
         return handle(request)
 
     monkeypatch.setattr(ai_auth, "TRANSPORT", httpx.MockTransport(flaky))
-    with TestClient(_app(), raise_server_exceptions=False) as client:
-        r = client.post("/expand", headers=fake.headers())
-        assert r.status_code == 200
-        _wait_until(lambda: len(attempts) >= 1)
-        assert fake.statuses("expand") == ["pending"]
+    r = client.post("/expand", headers=fake.headers())
+    assert r.status_code == 200
+    _wait_until(lambda: len(attempts) >= 1)
+    assert fake.statuses("expand") == ["pending"]
 
 
 def test_expired_token_is_401_token_expired(client, fake):

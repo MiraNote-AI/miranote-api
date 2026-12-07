@@ -85,7 +85,8 @@ def client(fake_llm):
                 attr.model_rebuild()
             except Exception:
                 pass
-    return (
-        TestClient(main.app, headers={"Authorization": "Bearer test-token"}),
-        fake_llm,
-    )
+    # Persistent portal (`with ... as c`): a bare TestClient tears down its
+    # event loop after every request, cancelling the gate's background
+    # settle before it lands (ai_auth._settle_in_background).
+    with TestClient(main.app, headers={"Authorization": "Bearer test-token"}) as c:
+        yield c, fake_llm

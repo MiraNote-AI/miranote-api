@@ -47,7 +47,11 @@ def svc(monkeypatch):
     monkeypatch.setattr(main.border, "ai_outline_border", lambda *args: b"png")
     accounts = FakeAccounts(caps={"image_generate": 1, "image_edit": 1})
     accounts.install(monkeypatch)
-    return TestClient(main.app), generate, accounts
+    # Persistent portal (`with ... as c`): a bare TestClient tears down its
+    # event loop after every request, cancelling the gate's background
+    # settle before it lands (ai_auth._settle_in_background).
+    with TestClient(main.app) as c:
+        yield c, generate, accounts
 
 
 def generate(http, headers):

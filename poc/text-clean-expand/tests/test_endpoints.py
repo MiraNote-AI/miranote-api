@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 
 import pytest
-from fastapi.testclient import TestClient
 
 from fake_accounts import FakeAccounts
 
@@ -434,10 +433,9 @@ def test_expand_failed_grounded_rewrite_is_a_502_not_charged(client, monkeypatch
     test_client, fake_llm = client
     accounts = FakeAccounts()
     accounts.install(monkeypatch)
-    http = TestClient(test_client.app)
     fake_llm.reply_with("Called mom; dad fixed the roof.", '["dad fixed the roof"]')  # the rewrite fails
 
-    r = http.post("/expand", json={"text": "called mom today"}, headers=accounts.headers())
+    r = test_client.post("/expand", json={"text": "called mom today"}, headers=accounts.headers())
 
     assert r.status_code == 502
     accounts.wait_for_settle("expand")
@@ -943,10 +941,9 @@ def test_expand_with_no_usable_addition_is_a_502_not_charged(client, monkeypatch
     test_client, fake_llm = client
     accounts = FakeAccounts()
     accounts.install(monkeypatch)
-    http = TestClient(test_client.app)
     fake_llm.reply_with(reply)
 
-    r = http.post("/expand", json={"text": TRIP_NOTE}, headers=accounts.headers())
+    r = test_client.post("/expand", json={"text": TRIP_NOTE}, headers=accounts.headers())
 
     assert r.status_code == 502
     assert r.json() == {"detail": "LLM reply added nothing to the note"}
@@ -1106,7 +1103,7 @@ def _expand_502(client, monkeypatch, note, reply):
     accounts = FakeAccounts()
     accounts.install(monkeypatch)
     fake_llm.reply_with(reply)
-    r = TestClient(test_client.app).post("/expand", json={"text": note}, headers=accounts.headers())
+    r = test_client.post("/expand", json={"text": note}, headers=accounts.headers())
     assert r.status_code == 502, r.text
     assert r.json() == {"detail": "LLM reply added nothing to the note"}
     accounts.wait_for_settle("expand")

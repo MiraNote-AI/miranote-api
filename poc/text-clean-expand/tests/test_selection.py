@@ -12,7 +12,6 @@ import re
 from pathlib import Path
 
 import pytest
-from fastapi.testclient import TestClient
 
 from fake_accounts import FakeAccounts
 
@@ -302,7 +301,7 @@ def test_selection_with_no_replacement_left_is_a_502_not_charged(client, monkeyp
     accounts.install(monkeypatch)
     fake_llm.reply_with(reply)
 
-    r = TestClient(test_client.app).post(path, json=_selection_body(path), headers=accounts.headers())
+    r = test_client.post(path, json=_selection_body(path), headers=accounts.headers())
 
     assert r.status_code == 502, r.text
     assert r.json() == {"detail": "LLM reply left nothing for the selected words"}
@@ -591,7 +590,7 @@ def test_expand_insert_with_only_repeats_is_a_502_not_charged(client, monkeypatc
     accounts.install(monkeypatch)
     fake_llm.reply_with(reply)
 
-    r = TestClient(test_client.app).post("/expand", json=LUNCH, headers=accounts.headers())
+    r = test_client.post("/expand", json=LUNCH, headers=accounts.headers())
 
     assert r.status_code == 502, r.text
     assert r.json() == {"detail": "LLM reply added nothing to the note"}
@@ -715,7 +714,7 @@ def test_expand_insert_failed_grounded_rewrite_is_a_502_not_charged(client, monk
     invented = "Mei brought her sister along."
     fake_llm.reply_with(invented, '["Mei brought her sister along"]')  # the rewrite fails
 
-    r = TestClient(test_client.app).post("/expand", json=LUNCH, headers=accounts.headers())
+    r = test_client.post("/expand", json=LUNCH, headers=accounts.headers())
 
     assert r.status_code == 502
     accounts.wait_for_settle("expand")
@@ -1030,7 +1029,7 @@ def test_expand_insert_with_nothing_but_copies_is_a_502_not_charged(client, monk
     accounts.install(monkeypatch)
     fake_llm.reply_with(reply)
 
-    r = TestClient(test_client.app).post("/expand", json=body, headers=accounts.headers())
+    r = test_client.post("/expand", json=body, headers=accounts.headers())
 
     assert r.status_code == 502, r.text
     assert r.json() == {"detail": "LLM reply added nothing to the note"}
