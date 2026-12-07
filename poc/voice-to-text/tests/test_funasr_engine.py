@@ -46,7 +46,7 @@ def funasr_app(stub_whisper, stub_emotion, monkeypatch):
     monkeypatch.setattr(main, "get_whisper_model", lambda: stub_whisper)
     monkeypatch.setattr(main, "analyze_emotion", stub_emotion, raising=False)
 
-    async def fake_correct(text):
+    async def fake_correct(text, context_block=""):
         return "corrected: " + text, "ok"
 
     monkeypatch.setattr(main, "correct_with_ai", fake_correct)

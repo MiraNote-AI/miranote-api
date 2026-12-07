@@ -71,10 +71,15 @@ def default_extra_body(model: str) -> Optional[Dict[str, Any]]:
     return {"enable_thinking": False} if model.lower().startswith("qwen") else None
 
 
-def build_messages(raw_text: str) -> List[Dict[str, str]]:
+def build_messages(raw_text: str, context_block: str = "") -> List[Dict[str, str]]:
     """The request body production has always sent: a single user turn, no
-    system role, prompt and transcript separated by a blank line."""
-    return [{"role": "user", "content": CORRECTION_PROMPT + "\n\n" + raw_text}]
+    system role, prompt and transcript separated by a blank line. A per-user
+    context block, when there is one, sits between prompt and transcript;
+    without it the request is byte-for-byte what it always was."""
+    head = CORRECTION_PROMPT
+    if context_block:
+        head += "\n\n" + context_block
+    return [{"role": "user", "content": head + "\n\n" + raw_text}]
 
 
 def is_rate_limited(error: Any) -> bool:
@@ -104,6 +109,7 @@ def correct_once(
     *,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     extra_body: Optional[Dict[str, Any]] = None,
+    context_block: str = "",
 ) -> CorrectionResult:
     """Send one correction request. Never raises -- a failure comes back as a
     result with status "failed", so a benchmark records it as a data point
@@ -116,7 +122,7 @@ def correct_once(
     """
     kwargs: Dict[str, Any] = {
         "model": model,
-        "messages": build_messages(raw_text),
+        "messages": build_messages(raw_text, context_block),
         "max_tokens": max_tokens,
     }
     if extra_body:

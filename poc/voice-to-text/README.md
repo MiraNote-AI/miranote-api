@@ -124,6 +124,60 @@ start with `funasr` selected and no URL or token. Self-hosted calls are not
 cost-capped; the existing access-token gate in front of `/transcribe` is
 unchanged.
 
+## Per-user context (`context` field)
+
+The app builds a small personal context **on the device** and sends it with
+each request. The server uses it for that request only: it is never stored and
+never logged (the log line carries counts, nothing else).
+
+`POST /transcribe` takes an optional multipart text field `context`, a JSON
+string:
+
+```json
+{
+  "hotwords": ["MiraNote", "Trader Joe's", "onboarding"],
+  "corrections": [{"from": "TJ", "to": "Trader Joe's"}]
+}
+```
+
+- `hotwords`: the user's frequent names, places, brand words, and English words
+  that appear inside Chinese text. Most important first.
+- `corrections`: pairs the user fixed by hand on earlier transcripts
+  (`from` = what the engine heard, `to` = what they meant). Most recent or most
+  repeated first.
+
+Limits. Anything over is cut **silently**
+by order (first items are kept), so send the most important first:
+
+| | limit |
+|---|---|
+| `hotwords` | 200 items |
+| `corrections` | 100 pairs |
+| each string | 1-40 characters; empty or longer strings are dropped, not shortened |
+| whole field | 16 KB (UTF-8); if over, items are dropped from the tail of the longer list |
+
+Duplicates (case-insensitive) are removed. Only a structurally broken field is
+an error: invalid JSON, a non-object, `hotwords` not a list, or `corrections`
+not a list answers **400** with `{"detail": "Bad context field: ..."}`. A field
+over 1 MB is also a 400. An absent or blank field behaves exactly as before.
+
+Where it goes:
+
+| stage | use |
+|---|---|
+| `funasr` engine | `hotwords` plus the `to` side of each correction, deduped, sent to the PC ahead of its default hotwords (the PC caps the total at 300; its defaults are what gets dropped) |
+| Whisper (engine, or fallback when the PC is down) | the same terms as a short `initial_prompt` (at most 40 terms / 200 characters) |
+| LLM correction pass | the lexicon and the pairs are added to the prompt, with the instruction to fix a word only when it was misheard toward this vocabulary or these past corrections, and never to rewrite phrasing or style otherwise. The rest of the prompt is unchanged |
+| `yanyi` engine | ignored |
+
+Example:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -F "file=@clip.m4a" \
+  -F 'context={"hotwords":["MiraNote"],"corrections":[{"from":"TJ","to":"Trader Joe'"'"'s"}]}' \
+  "http://localhost:8005/transcribe"
+```
+
 ## LLM configuration
 
 Post-correction is **optional**. Without an LLM key, `/transcribe`

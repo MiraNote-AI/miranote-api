@@ -44,7 +44,11 @@ PORT = int(os.getenv("STT_FUNASR_PORT", "8790"))
 DEVICE = os.getenv("STT_FUNASR_DEVICE", "cuda:0")
 HOTWORDS_FILE = Path(os.getenv("STT_FUNASR_HOTWORDS_FILE", str(HERE / "hotwords.json")))
 MAX_BYTES = int(os.getenv("STT_FUNASR_MAX_BYTES", str(32 * 1024 * 1024)))
-MAX_REQUEST_HOTWORDS = 200
+# Total hotwords per decode (user's + shared defaults). Every word is prompt
+# tokens in front of the audio, so it is bounded. The backend sends up to 300
+# (200 lexicon + 100 correction targets); with the user's words first, the
+# defaults are what gets dropped when a user has a full lexicon.
+MAX_HOTWORDS = int(os.getenv("STT_FUNASR_MAX_HOTWORDS", "300"))
 
 _bearer = HTTPBearer(auto_error=False)
 _model = None
@@ -80,9 +84,12 @@ def parse_hotwords(values: Optional[List[str]]) -> List[str]:
 
 
 def merge_hotwords(defaults: List[str], extra: List[str]) -> List[str]:
-    """Defaults first, request words after, case-insensitive de-duplication."""
+    """The caller's words first (they are the user's), then the shared
+    defaults, case-insensitive de-duplication, capped at MAX_HOTWORDS."""
     seen, merged = set(), []
-    for word in list(defaults) + list(extra)[:MAX_REQUEST_HOTWORDS]:
+    for word in list(extra) + list(defaults):
+        if len(merged) >= MAX_HOTWORDS:
+            break
         key = word.lower()
         if key not in seen:
             seen.add(key)
@@ -178,7 +185,8 @@ def transcribe(
     """Transcribe one recording.
 
     `hotwords` may repeat, or hold a comma/newline list or a JSON array; they
-    are merged after the shared defaults unless use_default_hotwords=false.
+    go ahead of the shared defaults unless use_default_hotwords=false.
+    The request's words are used for this decode only and never logged.
     `language` is a hint passed to the model (for example "zh" or "en");
     omit it for the code-switch default.
     """

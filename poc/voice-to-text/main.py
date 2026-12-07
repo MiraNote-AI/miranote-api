@@ -11,7 +11,7 @@ from threading import Lock
 from typing import Any, Dict, Literal, Optional, Tuple
 
 import whisper
-from fastapi import FastAPI, UploadFile, File, Query, HTTPException
+from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
@@ -23,6 +23,7 @@ from yanyi_client import YanYiError, health as yanyi_health, transcribe as yanyi
 import emotion
 from emotion import analyze_emotion
 import correction
+import user_context
 from correction import CORRECTION_PROMPT
 
 load_dotenv()
@@ -124,14 +125,14 @@ def _mean_logprob(result: Dict[str, Any]) -> float:
     return sum(scores) / len(scores)
 
 
-def _transcribe_picking_language(tmp_path: str) -> Dict[str, Any]:
+def _transcribe_picking_language(tmp_path: str, **extra: Any) -> Dict[str, Any]:
     """Closed-set selection behind `lang=auto`: decode the clip as zh and
     as en, keep whichever Whisper itself scored higher. Open-set detection
     stays off (it misfires on short clips -- the original reason it was
     disabled); a two-way choice cannot wander off to a third language."""
     model = get_whisper_model()
     candidates = [
-        model.transcribe(tmp_path, language=candidate, verbose=False)
+        model.transcribe(tmp_path, language=candidate, verbose=False, **extra)
         for candidate in ("zh", "en")
     ]
     return max(candidates, key=_mean_logprob)
@@ -329,7 +330,7 @@ app.add_middleware(
 # below and for the tests that check it.
 
 
-async def correct_with_ai(raw_text: str) -> Tuple[Optional[str], str]:
+async def correct_with_ai(raw_text: str, context_block: str = "") -> Tuple[Optional[str], str]:
     """Use the configured LLM to correct Whisper transcription errors.
 
     Returns (corrected_text, status) where status is one of:
@@ -347,6 +348,7 @@ async def correct_with_ai(raw_text: str) -> Tuple[Optional[str], str]:
         result = await asyncio.to_thread(
             correction.correct_once, raw_text, llm, LLM_MODEL,
             extra_body=correction.default_extra_body(LLM_MODEL),
+            context_block=context_block,
         )
         if result.status == "ok":
             return result.text, "ok"
@@ -405,6 +407,14 @@ async def transcribe(
         True,
         description="Run acoustic emotion classifier on the audio (adds ~1 sec).",
     ),
+    context: Optional[str] = Form(
+        None,
+        description=(
+            "Optional per-user context, a JSON string "
+            '{"hotwords": [str], "corrections": [{"from": str, "to": str}]}. '
+            "Used for this request only; never stored or logged. See README."
+        ),
+    ),
 ):
     """
     Voice-to-text endpoint.
@@ -415,8 +425,14 @@ async def transcribe(
       AI-corrected version; `correct` and `lang` apply to that engine only,
       since YanYi takes neither and returns a finished transcript
     """
+    try:
+        user_ctx = user_context.parse_context(context)
+    except user_context.ContextError as error:
+        raise HTTPException(status_code=400, detail=f"Bad context field: {error}")
     raw_bytes = await file.read()
-    print(f"/transcribe: filename={file.filename!r} size={len(raw_bytes)} bytes")
+    # Counts only: the context holds the user's names and vocabulary.
+    print(f"/transcribe: filename={file.filename!r} size={len(raw_bytes)} bytes "
+          f"context[{user_ctx.counts()}]")
     # MediaRecorder can emit empty/headers-only blobs if the user stops before
     # any audio chunks arrive. ffmpeg then fails to parse the container and
     # Whisper bubbles a 500. Cheap pre-check turns this into a clean 422.
@@ -453,6 +469,7 @@ async def transcribe(
                     base_url=STT_FUNASR_URL,
                     token=STT_FUNASR_TOKEN,
                     timeout=STT_FUNASR_TIMEOUT,
+                    hotwords=user_ctx.asr_hotwords(),
                 )
                 raw_text = payload["text"]
             except Exception as error:  # noqa: BLE001 -- never fail the user's request
@@ -473,11 +490,20 @@ async def transcribe(
             # against a corrector whose worst case is about 60s.
         elif engine == "whisper":
             try:
+                # Whisper has no hotword list; the closest thing is a short
+                # initial_prompt. Passed only when there is context, so a
+                # request without one decodes exactly as before.
+                extra: Dict[str, Any] = {}
+                if user_ctx.whisper_prompt():
+                    extra["initial_prompt"] = user_ctx.whisper_prompt()
                 if lang == "auto":
-                    result = await asyncio.to_thread(_transcribe_picking_language, tmp_path)
+                    result = await asyncio.to_thread(
+                        _transcribe_picking_language, tmp_path, **extra
+                    )
                 else:
                     result = await asyncio.to_thread(
-                        get_whisper_model().transcribe, tmp_path, language=lang, verbose=False
+                        get_whisper_model().transcribe, tmp_path,
+                        language=lang, verbose=False, **extra
                     )
                 result = drop_no_speech_segments(result)
             except Exception as e:
@@ -502,7 +528,9 @@ async def transcribe(
 
         # Fun-ASR output goes through the same correction pass as Whisper's.
         if engine in ("whisper", "funasr") and correct and raw_text.strip():
-            corrected_text, correction_status = await correct_with_ai(raw_text)
+            corrected_text, correction_status = await correct_with_ai(
+                raw_text, user_context.correction_block(user_ctx)
+            )
 
         emotion_result: Optional[Dict[str, Any]] = None
         emotion_status = "skipped"
