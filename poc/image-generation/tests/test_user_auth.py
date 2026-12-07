@@ -9,6 +9,7 @@ call is stubbed.
 from __future__ import annotations
 
 import os
+from types import SimpleNamespace
 
 import pytest
 from fastapi import HTTPException
@@ -56,6 +57,17 @@ def generate(http, headers):
 
 def border(http, headers, mode):
     return http.post("/border", params={"mode": mode, "prompt": "a thin white line"}, files={"file": ("a.png", b"img")}, headers=headers)
+
+
+def describe(http, headers):
+    return http.post("/describe", files={"file": ("a.png", b"img")}, headers=headers)
+
+
+def _stub_describe_client(monkeypatch):
+    """main._get_client() stood in so /describe never reaches Vertex."""
+    monkeypatch.setattr(main, "_get_client", lambda: SimpleNamespace(
+        models=SimpleNamespace(generate_content=lambda **kw: SimpleNamespace(text="a description"))
+    ))
 
 
 def test_a_valid_user_token_is_served_and_charged(svc):
@@ -120,6 +132,31 @@ def test_accounts_down_is_503(svc):
     r = generate(http, accounts.headers())
     assert r.status_code == 503 and r.json()["reason"] == "accounts_unavailable"
     assert gen.calls == 0
+
+
+def test_describe_over_the_cap_is_429_with_a_ledger_row(svc, monkeypatch):
+    """describe is a new cap (api #151 follow-up): a signed-in request past
+    it is refused before the model call and leaves a ledger row."""
+    http, _, accounts = svc
+    accounts.caps["describe"] = 1
+    _stub_describe_client(monkeypatch)
+    assert describe(http, accounts.headers()).status_code == 200
+    r = describe(http, accounts.headers())
+    assert r.status_code == 429
+    assert r.json()["reason"] == "quota" and r.json()["feature"] == "describe" and r.json()["resets_at"]
+    assert accounts.statuses("describe") == ["ok"]
+
+
+def test_beta_describe_over_the_cap_is_429_with_a_ledger_row(svc, monkeypatch):
+    """Same as above, for the shared beta token's flat daily cap."""
+    http, _, accounts = svc
+    accounts.beta_caps["describe"] = 1
+    _stub_describe_client(monkeypatch)
+    assert describe(http, BETA).status_code == 200
+    r = describe(http, BETA)
+    assert r.status_code == 429
+    assert r.json()["reason"] == "quota" and r.json()["feature"] == "describe" and r.json()["plan"] == "beta"
+    assert accounts.beta_charged("describe") == 1
 
 
 def test_beta_flag_off_rejects_the_beta_token(svc, monkeypatch):

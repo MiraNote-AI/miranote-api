@@ -269,8 +269,16 @@ app = FastAPI(title="MiraNote Voice-to-Text", version="0.1.0", lifespan=lifespan
 # token. Installed before CORSMiddleware on purpose: the most recently added
 # middleware is the outermost, and CORS must stay outside the gate to answer a
 # browser preflight, which carries no Authorization header.
-# Signed in, but not metered: transcription has no cap in design 2.
-ai_auth.install(app)
+# Signed in, metered only under the hosted YanYi engine (api #151 follow-up):
+# the local Whisper model costs this host's own compute, not a per-call bill,
+# so it stays uncapped as in design 2. TRANSCRIBE_ENGINE is a restart-time
+# choice, so `applies` reads the module constant rather than the request.
+ai_auth.install(app, metered={
+    "/transcribe": ai_auth.Metered(
+        "transcribe", model=YANYI_MODE,
+        applies=lambda request: TRANSCRIBE_ENGINE == "yanyi",
+    ),
+})
 
 # POC default is permissive so the unified local UI can call across ports.
 # Set CORS_ALLOW_ORIGIN (comma-separated) to scope this in any real

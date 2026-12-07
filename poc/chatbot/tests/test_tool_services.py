@@ -91,13 +91,14 @@ def _text_service(reached):
 
 def _image_service(reached):
     """The route canvas mode's look_at_page calls, behind the gate with the
-    metered map poc/image-generation/main.py installs (/generate, /stylize
-    and /border's ai_outline mode meter; /describe is not metered)."""
+    metered map poc/image-generation/main.py installs (/generate, /stylize,
+    /border's ai_outline mode and /describe all meter; api #151 follow-up)."""
     app = FastAPI()
     ai_auth.install(app, metered={
         "/generate": ai_auth.Metered("image_generate"),
         "/stylize": ai_auth.Metered("image_edit"),
         "/border": ai_auth.Metered("image_edit", applies=lambda r: r.query_params.get("mode") == "ai_outline"),
+        "/describe": ai_auth.Metered("describe"),
     })
 
     @app.post("/describe")
@@ -211,14 +212,17 @@ def test_look_at_page_reaches_describe_with_the_callers_header(svc):
     assert [(r["path"], r["Authorization"]) for r in reached] == [("/describe", BETA["Authorization"])]
 
 
-def test_a_signed_in_writers_look_reaches_describe_unmetered(svc):
+def test_a_signed_in_writers_look_reaches_describe_and_is_metered(svc):
     chat, reached, accounts = svc
     headers = accounts.headers()
     chat(_look_then_edit(), headers, page=PAGE)
     assert [r["Authorization"] for r in reached] == [headers["Authorization"]]
-    assert uuid.UUID(reached[0]["X-Request-ID"]) != uuid.UUID(headers["X-Request-ID"])
-    # /describe is not metered: the turn's own chat unit is the only row.
-    assert accounts.rows == {headers["X-Request-ID"]: {"feature": "chat", "status": "ok", "beta": False}}
+    describe_request_id = reached[0]["X-Request-ID"]
+    assert uuid.UUID(describe_request_id) != uuid.UUID(headers["X-Request-ID"])
+    # /describe is metered as "describe" (api #151 follow-up): the turn's own
+    # chat unit and the look's describe unit are each their own row.
+    assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok", "beta": False}
+    assert accounts.rows[describe_request_id] == {"feature": "describe", "status": "ok", "beta": False}
 
 
 @pytest.fixture

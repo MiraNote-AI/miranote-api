@@ -11,7 +11,8 @@ until the next UTC midnight, or until the budget is raised (restart).
     ACCOUNTS_DAILY_BUDGET_USD                 all features together
     ACCOUNTS_DAILY_BUDGET_USD_<FEATURE>       one feature: CHAT, EXPAND,
                                               IMAGE_GENERATE, IMAGE_EDIT,
-                                              PHOTO_PUSH, MOOD
+                                              PHOTO_PUSH, MOOD, DESCRIBE,
+                                              COLLECTIONS_ROUND, TRANSCRIBE
 
 Unset or empty means no budget, so nothing changes until one is set. 0
 pauses the feature at once.
@@ -35,7 +36,8 @@ shared beta token, independent of the USD kill switch above and of a
 signed-in user's plan cap in quotas.py -- there is no user to carry a plan.
 
     BETA_DAILY_CAP_<FEATURE>   CHAT, EXPAND, IMAGE_GENERATE, IMAGE_EDIT,
-                               PHOTO_PUSH, MOOD; unset = the default below
+                               PHOTO_PUSH, MOOD, DESCRIBE, COLLECTIONS_ROUND,
+                               TRANSCRIBE; unset = the default below
 
 Over the cap, /usage/reserve_beta answers 429 with the same shape a user
 quota does: {"reason": "quota", "feature", "plan": "beta", "limit",
@@ -84,6 +86,9 @@ _DEFAULT_BETA_CAPS = {
     "image_edit": 50,
     "photo_push": 20,
     "mood": 1000,
+    "describe": 500,
+    "collections_round": 100,
+    "transcribe": 300,
 }
 
 # (day, scope) pairs already logged, so a tripped budget logs once a day

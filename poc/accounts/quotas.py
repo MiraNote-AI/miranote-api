@@ -62,6 +62,9 @@ _FREE_CAPS = {
     "image_edit": Cap(2, MONTH, ("image_edit",)),
     "photo_push": Cap(1, WEEK, ("photo_push",)),
     "mood": Cap(30, DAY, ("mood",)),
+    "describe": Cap(20, DAY, ("describe",)),
+    "collections_round": Cap(5, DAY, ("collections_round",)),
+    "transcribe": Cap(20, DAY, ("transcribe",)),
 }
 _PLUS_CAPS = {
     "chat": Cap(200, DAY, ("chat",)),
@@ -70,6 +73,9 @@ _PLUS_CAPS = {
     "image_edit": Cap(100, MONTH, _IMAGES),
     "photo_push": Cap(1, DAY, ("photo_push",)),
     "mood": Cap(30, DAY, ("mood",)),
+    "describe": Cap(300, DAY, ("describe",)),
+    "collections_round": Cap(50, DAY, ("collections_round",)),
+    "transcribe": Cap(300, DAY, ("transcribe",)),
 }
 _SANDBOX_PLUS_CAPS = {
     "chat": Cap(30, DAY, ("chat",)),
@@ -78,6 +84,9 @@ _SANDBOX_PLUS_CAPS = {
     "image_edit": Cap(10, MONTH, _IMAGES),
     "photo_push": Cap(1, WEEK, ("photo_push",)),
     "mood": Cap(30, DAY, ("mood",)),
+    "describe": Cap(30, DAY, ("describe",)),
+    "collections_round": Cap(10, DAY, ("collections_round",)),
+    "transcribe": Cap(30, DAY, ("transcribe",)),
 }
 CAPS: Dict[Tuple[str, str], Dict[str, Cap]] = {
     (FREE, "Production"): _FREE_CAPS,

@@ -6,6 +6,8 @@ import io
 import pytest
 from fastapi.testclient import TestClient
 
+from fake_accounts import FakeAccounts
+
 from tests.conftest import load_voice_main
 
 
@@ -39,7 +41,10 @@ class _YanYiStub:
 
 @pytest.fixture
 def yanyi_app(stub_whisper, stub_emotion, monkeypatch):
-    """App loaded with the YanYi engine selected and the network call stubbed."""
+    """App loaded with the YanYi engine selected and the network call stubbed.
+    /transcribe is metered as "transcribe" under this engine (api #151
+    follow-up), so the beta token now reserves against the accounts
+    service too."""
     monkeypatch.setenv("BETA_TOKENS", "test-token")
     monkeypatch.setenv("LLM_API_KEY", "fake")
     monkeypatch.setenv("WHISPER_MODEL", "tiny")
@@ -52,6 +57,8 @@ def yanyi_app(stub_whisper, stub_emotion, monkeypatch):
     monkeypatch.setattr(main, "yanyi_transcribe", stub, raising=False)
     monkeypatch.setattr(main, "get_whisper_model", lambda: stub_whisper)
     monkeypatch.setattr(main, "analyze_emotion", stub_emotion, raising=False)
+    accounts = FakeAccounts()
+    accounts.install(monkeypatch)
 
     from fastapi.testclient import TestClient
     client = TestClient(main.app, headers={"Authorization": "Bearer test-token"})

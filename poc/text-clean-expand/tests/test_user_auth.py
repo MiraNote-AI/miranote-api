@@ -97,11 +97,13 @@ def test_a_failed_retry_after_a_paid_first_call_is_served_and_charged(svc):
     assert accounts.statuses("expand") == ["ok"]
 
 
-def test_unmetered_routes_take_a_user_token(svc):
+def test_clean_shares_the_expand_cap(svc):
+    """/clean, /shorten, /keywords and /caption all meter as expand too
+    (api #151 follow-up): the free cap is shared by every one-shot route."""
     http, fake_llm, accounts = svc
     fake_llm.reply_with("Clean.")
     assert http.post("/clean", json={"text": "x"}, headers=accounts.headers()).status_code == 200
-    assert accounts.rows == {}
+    assert accounts.statuses("expand") == ["ok"]
 
 
 def test_accounts_down_is_503_for_a_metered_route(svc):

@@ -8,8 +8,8 @@ Replaces beta_auth.install on every AI service. A request carries
   call), then
   a metered route reserves one unit with the accounts service before the
   handler runs and settles it after: `ok` on a 2xx answer, `failed` (not
-  charged) on anything else. Any other route (/describe, /clean,
-  transcription, ...) asks the accounts service whether the user still
+  charged) on anything else. Any other route (whisper-engine transcription,
+  local-only /cutout, ...) asks the accounts service whether the user still
   exists (/usage/user, one primary-key read), so a deleted account is cut
   off at once there too (design 3.2, 6.1); or
 - the shared beta token (beta_auth), accepted while ACCEPT_BETA_TOKENS is on
@@ -87,6 +87,16 @@ COST_USD = {
     "image_edit": 0.04,
     "photo_push": 0.01,
     "mood": 0.0005,
+    # A single Gemini vision call (/describe, and /cutout's prompted modes):
+    # cheaper than a drawn image, pricier than a text-only "expand" call.
+    "describe": 0.01,
+    # One qwen3.7-flash call over a handful of small (336px) photos -- lighter
+    # than photo_push's two-call compose over full-size ones.
+    "collections_round": 0.005,
+    # YanYi is a partner-hosted endpoint with no published per-call or
+    # per-minute rate; this estimate follows published hosted-ASR pricing
+    # (OpenAI Whisper API: $0.006/minute) for a typical short voice note.
+    "transcribe": 0.006,
 }
 
 # Tests swap in an httpx transport (a fake accounts service, or the real one

@@ -228,10 +228,12 @@ here:
   timestamps, not `status`, decide). A Production chain wins over a
   Sandbox one; a Sandbox entitlement has its own lower caps.
 - Caps are all in `quotas.py` (`CAPS`); change a number and restart.
-  Features: `chat`, `expand` (expand, polish and rewrite),
-  `image_generate`, `image_edit` (stylize, AI border), `photo_push`,
-  `mood` (signed-in only). Windows: rolling 24 h, rolling 7 days, or
-  the UTC month.
+  Features: `chat`, `expand` (expand, polish, rewrite, clean, shorten,
+  keywords and caption), `image_generate`, `image_edit` (stylize, AI
+  border), `photo_push`, `mood` (signed-in only), `describe` (describe
+  and prompt-based cutout), `collections_round` (the three photo
+  collection rounds), `transcribe` (hosted-YanYi transcription only).
+  Windows: rolling 24 h, rolling 7 days, or the UTC month.
 - Reserve locks the user's row (`SELECT ... FOR UPDATE`), counts the window
   and inserts a `pending` row in one transaction, so parallel requests
   cannot overshoot a cap. `ok` rows count, `failed` rows do not, and a
@@ -261,7 +263,7 @@ repo root `.env`, which this service does not read), in USD:
 | variable | budget |
 |---|---|
 | `ACCOUNTS_DAILY_BUDGET_USD` | all features together |
-| `ACCOUNTS_DAILY_BUDGET_USD_CHAT`, `_EXPAND`, `_IMAGE_GENERATE`, `_IMAGE_EDIT`, `_PHOTO_PUSH`, `_MOOD` | one feature |
+| `ACCOUNTS_DAILY_BUDGET_USD_CHAT`, `_EXPAND`, `_IMAGE_GENERATE`, `_IMAGE_EDIT`, `_PHOTO_PUSH`, `_MOOD`, `_DESCRIBE`, `_COLLECTIONS_ROUND`, `_TRANSCRIBE` | one feature |
 
 `0` pauses a feature at once. A malformed value or an unknown name
 stops the service at startup, and the `daily budgets` line logged at
@@ -296,7 +298,7 @@ until tuned from real beta spend):
 
 | variable | caps |
 |---|---|
-| `BETA_DAILY_CAP_CHAT`, `_EXPAND`, `_IMAGE_GENERATE`, `_IMAGE_EDIT`, `_PHOTO_PUSH`, `_MOOD` | one feature's daily request cap |
+| `BETA_DAILY_CAP_CHAT`, `_EXPAND`, `_IMAGE_GENERATE`, `_IMAGE_EDIT`, `_PHOTO_PUSH`, `_MOOD`, `_DESCRIBE`, `_COLLECTIONS_ROUND`, `_TRANSCRIBE` | one feature's daily request cap |
 
 A malformed value stops the service at startup, and the `beta daily caps`
 line logged at startup lists the caps in force. Counted the same way as a
