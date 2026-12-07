@@ -21,6 +21,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
+from starlette.background import BackgroundTask
 
 import ai_auth
 import beta_auth
@@ -118,18 +119,28 @@ def _wait_until(predicate, timeout=2.0):
     raise AssertionError("condition not met within {}s".format(timeout))
 
 
-def test_a_slow_settle_does_not_delay_the_response(client, fake):
-    """api #123 (#112 follow-up): settle used to sit on the response path,
-    so a 1 s settle made the answer 1 s slower. It no longer does; the
-    ledger still ends up correct once the background settle lands."""
-    fake.settle_delay = 0.5
-    start = time.monotonic()
-    r = client.post("/expand", headers=fake.headers())
-    elapsed = time.monotonic() - start
-    assert r.status_code == 200
-    assert elapsed < 0.5, elapsed
-    fake.wait_for_settle("expand")
-    assert fake.statuses("expand") == ["ok"]
+def test_a_slow_settle_hangs_off_the_response_as_its_own_background_task():
+    """api #123 (#112 follow-up): settle used to block the gate itself
+    (`await asyncio.to_thread(ticket.settle, ...)` before returning the
+    response), so a slow settle made the whole answer slower. Now
+    `_attach_settle` hangs it off the response as Starlette's own
+    BackgroundTask, which Response.__call__ always runs after sending the
+    response body, never before -- so a slow settle cannot delay what the
+    caller sees. (Not provable by timing a TestClient call: unlike a real
+    socket, which has already delivered the body by then, TestClient has
+    no way to tell "body sent" apart from "the whole ASGI call finished",
+    so its measured elapsed time would include the background task too.)"""
+    ticket = ai_auth.Ticket(uuid.uuid4(), "expand")
+
+    class FakeResponse:
+        background = None
+
+    response = FakeResponse()
+    ai_auth._attach_settle(response, ticket, True)
+
+    assert isinstance(response.background, BackgroundTask)
+    assert response.background.func == ticket.settle
+    assert response.background.args == (True,)
 
 
 def test_a_failing_settle_does_not_fail_the_response_and_leaves_the_row_pending(client, fake, monkeypatch):

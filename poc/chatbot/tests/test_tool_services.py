@@ -119,30 +119,24 @@ def svc(monkeypatch):
     accounts.install(monkeypatch)
 
     reached = []
-    # Persistent portals (`with ... as c`): a bare TestClient tears down
-    # its event loop after every request, cancelling the gate's background
-    # settle before it lands (ai_auth._settle_in_background).
-    with TestClient(_text_service(reached)) as text_svc, \
-            TestClient(_image_service(reached)) as image_svc, \
-            TestClient(main.app) as http:
-        services = {TEXT_URL: text_svc, IMAGE_URL: image_svc}
+    services = {TEXT_URL: TestClient(_text_service(reached)), IMAGE_URL: TestClient(_image_service(reached))}
 
-        # text_client and image_client both call httpx.post.
-        def post(url, json=None, files=None, params=None, headers=None, timeout=None):
-            base = next(b for b in services if url.startswith(b))
-            return services[base].post(url[len(base):], json=json, files=files, params=params, headers=headers)
+    # text_client and image_client both call httpx.post.
+    def post(url, json=None, files=None, params=None, headers=None, timeout=None):
+        base = next(b for b in services if url.startswith(b))
+        return services[base].post(url[len(base):], json=json, files=files, params=params, headers=headers)
 
-        monkeypatch.setattr(text_client.httpx, "post", post)
-        monkeypatch.setattr(main.config, "text_client", TextClient(TEXT_URL))
-        monkeypatch.setattr(main, "image_client", ImageClient(IMAGE_URL))
+    monkeypatch.setattr(text_client.httpx, "post", post)
+    monkeypatch.setattr(main.config, "text_client", TextClient(TEXT_URL))
+    monkeypatch.setattr(main, "image_client", ImageClient(IMAGE_URL))
 
-        def chat(script, headers, **body):
-            monkeypatch.setattr(main, "client", ScriptedModel(script))
-            r = http.post("/chat", json=dict(message="tidy this", **body), headers=headers)
-            assert r.status_code == 200, r.text
-            return r.json()
+    def chat(script, headers, **body):
+        monkeypatch.setattr(main, "client", ScriptedModel(script))
+        r = TestClient(main.app).post("/chat", json=dict(message="tidy this", **body), headers=headers)
+        assert r.status_code == 200, r.text
+        return r.json()
 
-        yield chat, reached, accounts
+    return chat, reached, accounts
 
 
 @pytest.mark.parametrize("mode", [{"notes": []}, {"page": PAGE}, {}], ids=["journal", "canvas", "plain"])
