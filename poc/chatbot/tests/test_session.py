@@ -1,4 +1,9 @@
 from __future__ import annotations
+import sys
+import threading
+import time
+from typing import List
+
 import pytest
 
 from poc.chatbot.session import SessionStore
@@ -64,3 +69,50 @@ def test_access_refreshes_ttl():
     store.get(sid)        # refresh
     clock[0] = 15         # 7 since last touch -> alive
     assert store.get(sid) == []
+
+
+def test_concurrent_create_get_replace_during_eviction():
+    # A tiny ttl keeps _evict_expired's dead-list non-empty, and a short GIL
+    # switch interval makes a thread swap land inside its list
+    # comprehension almost every time, racing against other threads'
+    # create() calls that resize the same dict.
+    old_interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        store = SessionStore(ttl_seconds=0.01)
+        sids: List[str] = []
+        errors: List[Exception] = []
+        stop = threading.Event()
+
+        def creator() -> None:
+            while not stop.is_set():
+                sid = store.create(seed=[{"role": "system", "content": "hi"}])
+                sids.append(sid)
+
+        def accessor() -> None:
+            while not stop.is_set():
+                if not sids:
+                    continue
+                sid = sids[-1]
+                try:
+                    store.get(sid)
+                    store.replace(sid, [{"role": "user", "content": "x"}])
+                except KeyError:
+                    pass  # expired between calls; expected with such a tiny ttl
+                except Exception as exc:  # the race under test
+                    errors.append(exc)
+
+        threads = (
+            [threading.Thread(target=creator) for _ in range(6)]
+            + [threading.Thread(target=accessor) for _ in range(6)]
+        )
+        for t in threads:
+            t.start()
+        time.sleep(0.5)
+        stop.set()
+        for t in threads:
+            t.join(timeout=5)
+    finally:
+        sys.setswitchinterval(old_interval)
+
+    assert not errors, errors
