@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import time
 import uuid
 from typing import Dict, List, Optional
 
@@ -39,6 +40,9 @@ class FakeAccounts:
         self.reachable = True
         self.rows: Dict[str, dict] = {}  # request_id -> {feature, status}
         self.settles: List[dict] = []
+        # A test's knob on /usage/settle only, to prove settle no longer
+        # sits on the response path (api #123, #112 follow-up).
+        self.settle_delay: float = 0.0
 
     # -- what the app holds -------------------------------------------------
 
@@ -106,6 +110,8 @@ class FakeAccounts:
         return httpx.Response(200, json={"request_id": body["request_id"]})
 
     def _settle(self, body: dict) -> httpx.Response:
+        if self.settle_delay:
+            time.sleep(self.settle_delay)
         self.settles.append(body)
         row = self.rows.get(body["request_id"])
         if row is None:

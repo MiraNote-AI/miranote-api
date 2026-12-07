@@ -8,10 +8,13 @@ Replaces beta_auth.install on every AI service. A request carries
   call), then
   a metered route reserves one unit with the accounts service before the
   handler runs and settles it after: `ok` on a 2xx answer, `failed` (not
-  charged) on anything else. Any other route (/describe, /clean,
-  transcription, ...) asks the accounts service whether the user still
-  exists (/usage/user, one primary-key read), so a deleted account is cut
-  off at once there too (design 3.2, 6.1); or
+  charged) on anything else. The settle itself runs after the response is
+  sent, not before (api #123, #112 follow-up: see `_settle_in_background`),
+  so a slow or unreachable accounts service never delays or fails the
+  caller's answer. Any other route (/describe, /clean, transcription, ...)
+  asks the accounts service whether the user still exists (/usage/user,
+  one primary-key read), so a deleted account is cut off at once there
+  too (design 3.2, 6.1); or
 - the shared beta token (beta_auth), accepted while ACCEPT_BETA_TOKENS is on
   (default) so TestFlight builds without sign-in keep working. Not metered;
   beta_auth's rate limit still applies. Paths in `beta_always` take it even
@@ -250,6 +253,30 @@ def _reason(response: httpx.Response) -> Optional[str]:
         return None
 
 
+# api #123 (#112 follow-up): settles run after the response is built, not
+# before it, so a slow or unreachable accounts service never adds its own
+# latency to the caller's answer. `_settle_in_background` schedules the
+# call as its own asyncio task rather than awaiting it in the gate; the
+# task still reaches `settle()` through asyncio.to_thread (below), which
+# hands the blocking httpx call to the event loop's default executor --
+# the same bounded ThreadPoolExecutor (min(32, os.cpu_count() + 4) workers
+# in CPython) that reserve, user_exists and verify_access_token already
+# use. Confirmed: moving settle off the response path does not give it a
+# dedicated executor, so a burst of slow settles ties up worker threads
+# from that shared pool for up to ACCOUNTS_TIMEOUT_SECONDS each -- it can
+# make other to_thread calls queue for a free worker, but it can no longer
+# make a response wait, and settle() never raises, so a settle that never
+# lands just leaves its row pending (see settle()'s docstring) rather than
+# failing or crashing the task.
+_background_settles: set = set()
+
+
+def _settle_in_background(ticket: "Ticket", ok: bool) -> None:
+    task = asyncio.create_task(asyncio.to_thread(ticket.settle, ok))
+    _background_settles.add(task)
+    task.add_done_callback(_background_settles.discard)
+
+
 def settle(request_id: uuid.UUID, feature: str, ok: bool) -> None:
     """Never raises: a settle that does not arrive leaves the row pending,
     which still counts -- the safe side for cost: toward the caps for its
@@ -379,11 +406,11 @@ def install(
         try:
             response = await call_next(request)
         except Exception:
-            await asyncio.to_thread(ticket.settle, False)
+            _settle_in_background(ticket, False)
             raise
         ok = 200 <= response.status_code < 300
         if not (ok and ticket.taken):
-            await asyncio.to_thread(ticket.settle, ok)
+            _settle_in_background(ticket, ok)
         return response
 
     if jwt is None:

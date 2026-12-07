@@ -11,7 +11,9 @@ id, and a body with any other field is refused.
 POST /events answers 404 unless TASTE_EVENTS_ENABLED=1, and 403 while the
 user's switch ("Use my choices to improve and personalize MiraNote") is
 off. The preferences routes answer either way, so the switch can always be
-turned off and the events deleted. The README lists every registered event.
+turned off and the events deleted. Past TASTE_EVENTS_DAILY_CAP events in a
+rolling 24 h it answers 429 instead of storing more. The README lists every
+registered event.
 """
 
 from __future__ import annotations
@@ -22,8 +24,9 @@ import uuid
 from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import JSONResponse
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
 from auth import current_user
@@ -57,6 +60,18 @@ MAX_BATCH = 100
 # An occurred_at further ahead than this is a broken clock; it would also
 # outlive the 18-month retention.
 MAX_CLOCK_AHEAD = dt.timedelta(days=1)
+
+# api #123 (#119 follow-up): about 5,000 events per rolling 24 h, answered
+# 429. No iOS logging code exists yet to measure against -- api #95 step 8
+# (the iOS side) is unbuilt: a search of MiraNote-AI/miranote-ios (code and
+# every branch) for the registered names in EVENTS and for "taste events"
+# turns up nothing. Sized against the server-side contract instead: a batch
+# is 1-100 events (MAX_BATCH) and a real session fires one event per picker
+# pick, not per picker open, so 5,000 is ~50 full batches a day -- far past
+# any plausible editing session, while still bounding a retried or runaway
+# client well short of unbounded table growth.
+TASTE_EVENTS_DAILY_CAP = 5000
+TASTE_EVENTS_WINDOW = dt.timedelta(hours=24)
 
 # Catalog ids: lowercase, no spaces. A format check, not the catalog: it
 # refuses typed text (spaces, capitals, punctuation, non-ASCII), but a slug
@@ -131,6 +146,7 @@ async def post_events(body: EventBatch, request: Request, user_id: uuid.UUID = D
         (dict(e.model_dump(), user_id=user_id, event_version=body.event_version) for e in body.events),
         key=lambda row: row["event_id"],
     )
+    now = dt.datetime.now(dt.timezone.utc)
     async with request.app.state.engine.begin() as conn:
         user = (
             await conn.execute(
@@ -143,6 +159,25 @@ async def post_events(body: EventBatch, request: Request, user_id: uuid.UUID = D
             raise HTTPException(401, detail="invalid access token")
         if not user.taste_events_enabled:
             raise HTTPException(403, detail="taste events are turned off for this account")
+        count, oldest = (
+            await conn.execute(
+                select(func.count(), func.min(taste_events.c.received_at)).where(
+                    taste_events.c.user_id == user_id,
+                    taste_events.c.received_at > now - TASTE_EVENTS_WINDOW,
+                )
+            )
+        ).one()
+        if count >= TASTE_EVENTS_DAILY_CAP:
+            resets_at = oldest + TASTE_EVENTS_WINDOW if oldest is not None else None
+            return JSONResponse(
+                {
+                    "reason": "quota",
+                    "feature": "taste_events",
+                    "limit": TASTE_EVENTS_DAILY_CAP,
+                    "resets_at": resets_at.isoformat() if resets_at is not None else None,
+                },
+                status_code=429,
+            )
         stored = (
             await conn.execute(
                 insert(taste_events)

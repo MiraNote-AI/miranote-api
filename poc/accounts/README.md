@@ -150,7 +150,7 @@ mood. `taste.py`.
 
 | route | body | answer |
 |---|---|---|
-| `POST /events` | `Authorization: Bearer <access>`, `{"event_version": 1, "events": [...]}` | `{"stored", "duplicates"}`; 401; 403 switch off; 404 collection off; 422 bad batch |
+| `POST /events` | `Authorization: Bearer <access>`, `{"event_version": 1, "events": [...]}` | `{"stored", "duplicates"}`; 401; 403 switch off; 404 collection off; 422 bad batch; 429 over the daily cap |
 | `GET /me/preferences` | `Authorization: Bearer <access>` | `{"taste_events_enabled"}` |
 | `PUT /me/preferences` | `Authorization: Bearer <access>`, `{"taste_events_enabled": bool}` | the same; `false` deletes the user's events |
 
@@ -170,6 +170,17 @@ mood. `taste.py`.
   or 422, refreshes its token and resends on 401, and resends one that
   failed otherwise. An `event_id` already stored is
   skipped (`duplicates`), so resending is safe.
+- **The daily cap** (api #123, `taste.TASTE_EVENTS_DAILY_CAP`) is 5,000
+  events per user per rolling 24 h, by server receipt time
+  (`received_at`), not the client's `occurred_at`. A batch that arrives
+  once the user is already at the cap answers 429
+  `{"reason": "quota", "feature": "taste_events", "limit", "resets_at"}`
+  instead of storing anything, whole, same as a bad event; a batch that
+  starts under the cap and would cross it is still stored (the cap is
+  checked once per call, not per event). Picked against the server-side
+  batch contract (1-100 events per call, one event per picker pick)
+  rather than real iOS traffic: the iOS side (api #95 step 8) logs no
+  taste events yet.
 - **No free text.** A field outside the list below is refused.
   `surface` and `item_id` are catalog ids: `[a-z0-9][a-z0-9_.-]{0,63}`,
   lowercase and without spaces. That is a format check, not the catalog:
