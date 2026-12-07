@@ -176,6 +176,8 @@ def test_a_writers_expand_and_polish_are_each_metered_as_expand(svc):
         _calls(_call("c2", "polish_text", {"text": "a note"})),
         _says("Done."),
     ], headers, notes=[])
+    accounts.wait_for_settle("chat")
+    accounts.wait_for_settle("expand")
     assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok"}
     assert accounts.statuses("expand") == ["ok", "ok"]
     assert {accounts.rows[r["X-Request-ID"]]["feature"] for r in reached} == {"expand"}
@@ -190,6 +192,7 @@ def test_a_writer_over_the_expand_cap_gets_the_quota_as_a_tool_error(svc):
     error = json.loads(body["tool_trace"][0]["result_preview"])["error"]
     assert error.startswith("text service returned 429") and '"quota"' in error
     # The chat turn still answered, so its own unit is charged.
+    accounts.wait_for_settle("chat")
     assert accounts.statuses("chat") == ["ok"]
 
 
@@ -218,6 +221,7 @@ def test_a_signed_in_writers_look_reaches_describe_unmetered(svc):
     assert [r["Authorization"] for r in reached] == [headers["Authorization"]]
     assert uuid.UUID(reached[0]["X-Request-ID"]) != uuid.UUID(headers["X-Request-ID"])
     # /describe is not metered: the turn's own chat unit is the only row.
+    accounts.wait_for_settle("chat")
     assert accounts.rows == {headers["X-Request-ID"]: {"feature": "chat", "status": "ok"}}
 
 
