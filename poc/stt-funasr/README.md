@@ -106,3 +106,9 @@ hotwords, and prints error rate per bucket plus median and p95 latency:
 $env:STT_FUNASR_TOKEN = "<token>"
 .venv\Scripts\python.exe bench.py --eval-dir D:\path\to\stt-eval --out D:\path\to\bench_out
 ```
+
+`ctx_eval.py` runs a leave-one-out personalisation eval over the same corpus:
+each clip gets a lexicon and correction pairs built from the OTHER clips'
+references, and is decoded with no hotwords, the default hotwords, and the
+per-user context (the same words voice-to-text would send). Needs `jieba`
+(`uv pip install jieba`). Output goes to `--out`, nothing is written to the repo.
