@@ -102,17 +102,24 @@ def test_concurrent_create_get_replace_during_eviction():
                 except Exception as exc:  # the race under test
                     errors.append(exc)
 
+        # Daemon threads, so a thread stuck on the lock cannot hold the
+        # interpreter open at exit: the test fails by name below instead.
         threads = (
-            [threading.Thread(target=creator) for _ in range(6)]
-            + [threading.Thread(target=accessor) for _ in range(6)]
+            [threading.Thread(target=creator, daemon=True) for _ in range(6)]
+            + [threading.Thread(target=accessor, daemon=True) for _ in range(6)]
         )
         for t in threads:
             t.start()
         time.sleep(0.5)
         stop.set()
+        deadline = time.monotonic() + 5
         for t in threads:
-            t.join(timeout=5)
+            t.join(timeout=max(0.0, deadline - time.monotonic()))
     finally:
         sys.setswitchinterval(old_interval)
 
+    # The lock is not reentrant: a locked method that calls another one
+    # (replace -> get, _evict_expired -> delete) blocks every thread forever.
+    stuck = [t.name for t in threads if t.is_alive()]
+    assert not stuck, "threads stuck on the SessionStore lock: %s" % stuck
     assert not errors, errors
