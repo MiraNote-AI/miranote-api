@@ -131,20 +131,3 @@ def parse_context(raw: Optional[str]) -> UserContext:
         else:
             corrections.pop()
     return UserContext(hotwords, corrections)
-
-
-def correction_block(ctx: UserContext) -> str:
-    """Text added to the LLM correction prompt, empty when no context."""
-    if not ctx:
-        return ""
-    lines = [
-        "User vocabulary for this transcript only. Fix a word ONLY when it was "
-        "misheard and the vocabulary or the past corrections below show what was "
-        "meant. Do not rewrite, rephrase, reorder or restyle anything else.",
-    ]
-    if ctx.hotwords:
-        lines.append("Vocabulary: " + ", ".join(ctx.hotwords))
-    if ctx.corrections:
-        lines.append("Past corrections made by this user (heard -> meant):")
-        lines += [f"- {a} -> {b}" for a, b in ctx.corrections]
-    return "\n".join(lines)

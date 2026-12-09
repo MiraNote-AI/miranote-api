@@ -56,17 +56,12 @@ if TRANSCRIBE_ENGINE == "yanyi" and not YANYI_API_KEY:
         "transcription would fail with 401 one caller at a time."
     )
 
-# Self-hosted Fun-ASR-Nano on the GPU PC, reached over the tailnet. The PC can
-# be off or asleep, so the timeout is short: a failed call hands the request to
-# Whisper, which needs the rest of the client's 110s budget.
-STT_FUNASR_URL = os.getenv("STT_FUNASR_URL", "").strip()
+# Self-hosted Fun-ASR-Nano, reached over loopback (same Mac as this backend).
+# The service can be stopped, so the timeout is short: a failed call hands
+# the request to Whisper, which needs the rest of the client's 110s budget.
+STT_FUNASR_URL = os.getenv("STT_FUNASR_URL", "http://127.0.0.1:8790").strip()
 STT_FUNASR_TOKEN = os.getenv("STT_FUNASR_TOKEN", "")
 STT_FUNASR_TIMEOUT = float(os.getenv("STT_FUNASR_TIMEOUT", "25"))
-# Every hotword is prompt in front of the audio and slows decoding (measured:
-# ~60 user terms took real-clip decoding from 3 s to 8 s), so only the head of
-# the user's list biases the PC. The full lexicon still reaches the text-only
-# correction prompt.
-STT_FUNASR_USER_HOTWORDS = int(os.getenv("STT_FUNASR_USER_HOTWORDS", "50"))
 if TRANSCRIBE_ENGINE == "funasr" and not (STT_FUNASR_URL and STT_FUNASR_TOKEN):
     raise ValueError(
         "TRANSCRIBE_ENGINE=funasr needs STT_FUNASR_URL and STT_FUNASR_TOKEN."
@@ -335,7 +330,7 @@ app.add_middleware(
 # below and for the tests that check it.
 
 
-async def correct_with_ai(raw_text: str, context_block: str = "") -> Tuple[Optional[str], str]:
+async def correct_with_ai(raw_text: str) -> Tuple[Optional[str], str]:
     """Use the configured LLM to correct Whisper transcription errors.
 
     Returns (corrected_text, status) where status is one of:
@@ -353,7 +348,6 @@ async def correct_with_ai(raw_text: str, context_block: str = "") -> Tuple[Optio
         result = await asyncio.to_thread(
             correction.correct_once, raw_text, llm, LLM_MODEL,
             extra_body=correction.default_extra_body(LLM_MODEL),
-            context_block=context_block,
         )
         if result.status == "ok":
             return result.text, "ok"
@@ -474,7 +468,7 @@ async def transcribe(
                     base_url=STT_FUNASR_URL,
                     token=STT_FUNASR_TOKEN,
                     timeout=STT_FUNASR_TIMEOUT,
-                    hotwords=user_ctx.asr_hotwords(STT_FUNASR_USER_HOTWORDS),
+                    hotwords=user_ctx.asr_hotwords(user_context.MAX_HOTWORDS),
                 )
                 raw_text = payload["text"]
             except Exception as error:  # noqa: BLE001 -- never fail the user's request
@@ -533,9 +527,7 @@ async def transcribe(
 
         # Fun-ASR output goes through the same correction pass as Whisper's.
         if engine in ("whisper", "funasr") and correct and raw_text.strip():
-            corrected_text, correction_status = await correct_with_ai(
-                raw_text, user_context.correction_block(user_ctx)
-            )
+            corrected_text, correction_status = await correct_with_ai(raw_text)
 
         emotion_result: Optional[Dict[str, Any]] = None
         emotion_status = "skipped"

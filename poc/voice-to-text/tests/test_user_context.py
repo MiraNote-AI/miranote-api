@@ -28,7 +28,6 @@ def test_absent_or_blank_context_is_empty():
     assert not uc.parse_context(None)
     assert not uc.parse_context("  ")
     assert uc.parse_context(None).whisper_prompt() == ""
-    assert uc.correction_block(uc.parse_context(None)) == ""
 
 
 def test_hotword_count_and_length_limits_truncate_silently():
@@ -80,20 +79,12 @@ def test_whisper_prompt_is_short_and_deduped():
     assert prompt.count("term1,") <= 1
 
 
-def test_correction_block_has_vocabulary_pairs_and_the_guard_instruction():
-    got = uc.parse_context(_ctx(hotwords=["MiraNote"],
-                                corrections=[{"from": "TJ", "to": "Trader Joe's"}]))
-    block = uc.correction_block(got)
-    assert "Vocabulary: MiraNote" in block
-    assert "- TJ -> Trader Joe's" in block
-    assert "Do not rewrite" in block
-
-
-def test_build_messages_unchanged_without_a_block():
+def test_build_messages_is_the_original_prompt_only():
+    # Measured harmful (debug/stt-eval/ctx_eval/CORRECTION.md): the context
+    # block was removed from the correction prompt, so build_messages takes
+    # no context_block argument any more.
     assert correction.build_messages("raw") == [
         {"role": "user", "content": correction.CORRECTION_PROMPT + "\n\n" + "raw"}]
-    with_block = correction.build_messages("raw", "BLOCK")[0]["content"]
-    assert with_block == correction.CORRECTION_PROMPT + "\n\nBLOCK\n\nraw"
 
 
 # ---- through the endpoint ----
@@ -120,8 +111,8 @@ def app(stub_emotion, monkeypatch):
     monkeypatch.setattr(main, "analyze_emotion", stub_emotion, raising=False)
     seen = []
 
-    async def fake_correct(text, context_block=""):
-        seen.append(context_block)
+    async def fake_correct(text):
+        seen.append(text)
         return "fixed", "ok"
 
     monkeypatch.setattr(main, "correct_with_ai", fake_correct)
@@ -140,7 +131,7 @@ def test_absent_context_behaves_as_before(app):
     r = _post(client)
     assert r.status_code == 200, r.text
     assert "initial_prompt" not in whisper.calls[0]
-    assert seen == [""]
+    assert seen == ["hello world"]
 
 
 def test_malformed_context_is_400_with_a_clear_message(app):
@@ -151,13 +142,15 @@ def test_malformed_context_is_400_with_a_clear_message(app):
     assert whisper.calls == []
 
 
-def test_context_reaches_whisper_prompt_and_correction_prompt(app):
+def test_context_reaches_whisper_prompt_but_not_correction(app):
+    # Measured harmful (debug/stt-eval/ctx_eval/CORRECTION.md): the context
+    # block was removed from the correction prompt. Whisper still gets it.
     client, _, whisper, seen = app
     ctx = _ctx(hotwords=[SECRET], corrections=[{"from": "TJ", "to": "Trader Joe's"}])
     assert _post(client, ctx).status_code == 200
     assert SECRET in whisper.calls[0]["initial_prompt"]
     assert "Trader Joe's" in whisper.calls[0]["initial_prompt"]
-    assert SECRET in seen[0] and "TJ -> Trader Joe's" in seen[0]
+    assert SECRET not in seen[0]
 
 
 def test_lang_auto_also_gets_the_prompt(app):
@@ -224,23 +217,23 @@ def test_asr_hotwords_order_is_corrections_then_lexicon_then_capped():
     assert ctx.asr_hotwords(0) == []
 
 
-def test_only_the_head_biases_funasr_but_correction_gets_everything(stub_emotion, monkeypatch):
+def test_full_lexicon_reaches_funasr_and_correction_gets_none(stub_emotion, monkeypatch):
+    # Retrieval now runs service-side, so the backend sends the caller's full
+    # lexicon (up to user_context.MAX_HOTWORDS) rather than only its head.
     monkeypatch.setenv("BETA_TOKENS", "test-token")
     monkeypatch.setenv("LLM_API_KEY", "fake")
     monkeypatch.setenv("WHISPER_MODEL", "tiny")
     monkeypatch.setenv("TRANSCRIBE_ENGINE", "funasr")
     monkeypatch.setenv("STT_FUNASR_URL", "http://pc.example:8790")
     monkeypatch.setenv("STT_FUNASR_TOKEN", "pc-token")
-    monkeypatch.setenv("STT_FUNASR_USER_HOTWORDS", "5")
     main = load_voice_main()
-    assert main.STT_FUNASR_USER_HOTWORDS == 5
     monkeypatch.setattr(main, "analyze_emotion", stub_emotion, raising=False)
-    sent, blocks = [], []
+    sent, texts = [], []
     monkeypatch.setattr(main, "funasr_transcribe",
                         lambda path, **kw: sent.append(kw["hotwords"]) or {"text": "hi"})
 
-    async def fake_correct(text, context_block=""):
-        blocks.append(context_block)
+    async def fake_correct(text):
+        texts.append(text)
         return "fixed", "ok"
 
     monkeypatch.setattr(main, "correct_with_ai", fake_correct)
@@ -248,27 +241,29 @@ def test_only_the_head_biases_funasr_but_correction_gets_everything(stub_emotion
     lex = [f"lex{i}" for i in range(60)]
     ctx = _ctx(hotwords=lex, corrections=[{"from": "x", "to": "Fix1"}, {"from": "y", "to": "Fix2"}])
     assert _post(client, ctx).status_code == 200
-    assert sent[0] == ["Fix1", "Fix2", "lex0", "lex1", "lex2"]
-    assert "lex59" in blocks[0] and "x -> Fix1" in blocks[0] and "y -> Fix2" in blocks[0]
-
-
-def test_user_hotword_cap_defaults_to_50(monkeypatch):
-    monkeypatch.setenv("BETA_TOKENS", "test-token")
-    monkeypatch.delenv("STT_FUNASR_USER_HOTWORDS", raising=False)
-    import dotenv
-    monkeypatch.setattr(dotenv, "load_dotenv", lambda *a, **k: False)
-    assert load_voice_main().STT_FUNASR_USER_HOTWORDS == 50
+    assert sent[0] == ["Fix1", "Fix2"] + lex
+    assert "lex59" not in texts[0] and "Fix1" not in texts[0]
 
 
 # ---- service-side merge (user first, defaults after, capped) ----
 
-def test_service_merge_puts_user_words_first_and_caps(monkeypatch):
+def _load_stt_service():
     import importlib.util
+    import sys
     from pathlib import Path
-    path = Path(__file__).resolve().parents[2] / "stt-funasr" / "service.py"
-    spec = importlib.util.spec_from_file_location("stt_service", path)
-    svc = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(svc)
+    service_dir = Path(__file__).resolve().parents[2] / "stt-funasr"
+    sys.path.insert(0, str(service_dir))
+    try:
+        spec = importlib.util.spec_from_file_location("stt_service", service_dir / "service.py")
+        svc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(svc)
+    finally:
+        sys.path.remove(str(service_dir))
+    return svc
+
+
+def test_service_merge_puts_user_words_first_and_caps():
+    svc = _load_stt_service()
     assert svc.merge_hotwords(["D1", "d2"], ["U1", "D1"]) == ["U1", "D1", "d2"]
     assert svc.MAX_HOTWORDS == 80
     user = [f"u{i}" for i in range(50)]

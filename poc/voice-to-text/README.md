@@ -103,20 +103,20 @@ with detail `budget_exhausted`.
 
 ```bash
 TRANSCRIBE_ENGINE=funasr
-STT_FUNASR_URL=http://100.90.84.34:8790
-STT_FUNASR_TOKEN=<token configured on the GPU PC>
+STT_FUNASR_URL=http://127.0.0.1:8790   # default; the service is loopback-only
+STT_FUNASR_TOKEN=<token configured for the service>
 STT_FUNASR_TIMEOUT=25
 ```
 
-Fun-ASR-Nano runs on a GPU PC reached over the tailnet; see `../stt-funasr/`.
-It handles zh/en code-switching and the PC's shared hotword list. The raw
-transcript goes through the same LLM correction pass as Whisper's
-(`correct=false` skips it).
+Fun-ASR-Nano runs on this same Mac, reached over loopback; see
+`../stt-funasr/`, which also runs retrieval-then-bias personalisation over
+a request's hotwords (see "Per-user context" below). The raw transcript goes
+through the same LLM correction pass as Whisper's (`correct=false` skips it).
 
-The PC can be off, so **any** failure (timeout, refused, bad token, 5xx,
-malformed body) is logged and that request is answered by local Whisper
-instead. The user's request never fails because the PC is down. Whisper is
-therefore preloaded in this mode too, and the response says what happened:
+The service can be stopped, so **any** failure (timeout, refused, bad token,
+5xx, malformed body) is logged and that request is answered by local Whisper
+instead. The user's request never fails because the service is down. Whisper
+is therefore preloaded in this mode too, and the response says what happened:
 `engine` is `whisper` and `fallback_from` is `"funasr"` on a fallback, while
 `fallback_from` is `null` otherwise. `GET /health` reports `funasr:
 ok|unreachable|unconfigured`, probed once at startup. The service refuses to
@@ -141,8 +141,9 @@ string:
 ```
 
 - `hotwords`: the user's frequent names, places, brand words, and English words
-  that appear inside Chinese text. Up to 200, **most important first**: only the
-  first ~50 bias decoding (see below), the whole list feeds the correction prompt.
+  that appear inside Chinese text. Up to 200, most important first (the funasr
+  engine sends the whole list and its own retrieval step picks the terms
+  relevant to this clip, see below).
 - `corrections`: pairs the user fixed by hand on earlier transcripts
   (`from` = what the engine heard, `to` = what they meant). Most recent or most
   repeated first.
@@ -166,9 +167,9 @@ Where it goes:
 
 | stage | use |
 |---|---|
-| `funasr` engine | at most `STT_FUNASR_USER_HOTWORDS` (default 50) terms: the `to` side of each correction first, then `hotwords` in the order sent, deduped. The PC puts them ahead of its default hotwords and fills up to its own total cap (`STT_FUNASR_MAX_HOTWORDS`, default 80). Every extra hotword slows decoding: about 90 terms took a 24 s clip from 3 s to 8 s |
-| Whisper (engine, or fallback when the PC is down) | the same terms as a short `initial_prompt` (at most 40 terms / 200 characters) |
-| LLM correction pass | the full lexicon (all 200) and all pairs are added to the prompt, with the instruction to fix a word only when it was misheard toward this vocabulary or these past corrections, and never to rewrite phrasing or style otherwise. The rest of the prompt is unchanged |
+| `funasr` engine | the full lexicon, up to `user_context.MAX_HOTWORDS` (200) terms: the `to` side of each correction first, then `hotwords` in the order sent, deduped. The service runs phonetic retrieval over this list against what it actually heard and biases decoding toward only the terms it retrieved -- see `../stt-funasr/README.md` |
+| Whisper (engine, or fallback when the service is down) | the same terms as a short `initial_prompt` (at most 40 terms / 200 characters) |
+| LLM correction pass | **not used.** Measured harmful (`debug/stt-eval/ctx_eval/CORRECTION.md`): a text-only correction model has no access to the audio, so it cannot tell "this is a word this user sometimes uses" from "this is the word in this recording" -- every traceable case of the context block changing a word inserted a vocabulary term the speaker did not say. The correction prompt is the original one, unchanged by context |
 | `yanyi` engine | ignored |
 
 Example:

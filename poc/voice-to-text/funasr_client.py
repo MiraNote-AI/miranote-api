@@ -1,7 +1,7 @@
 """Client for the self-hosted Fun-ASR-Nano service (poc/stt-funasr).
 
 One of the engines behind /transcribe (TRANSCRIBE_ENGINE=funasr). The service
-runs on a GPU box reachable over the tailnet, so unlike YanYi it can simply be
+runs on this same Mac, reached over loopback, so unlike YanYi it can simply be
 off. Every failure here is raised as FunAsrError and the caller falls back to
 local Whisper; nothing in this module should ever reach the user as an error.
 
@@ -11,7 +11,12 @@ Wire contract (see poc/stt-funasr/service.py):
     Authorization: Bearer <token>
     multipart/form-data: file=<audio>, [hotwords=<word> ...], [language=<hint>]
 
-    200 -> {"text": str, "engine": str, "duration_s": float, "latency_s": float}
+    `hotwords` is the caller's per-user lexicon; the service runs retrieval
+    over it and only this module's caller needs to know that -- this client
+    just forwards whatever list it is given.
+
+    200 -> {"text": str, "engine": str, "duration_s": float, "latency_s": float,
+            "retrieved": int, "fallback": bool, "latencies": {...}}
     non-200 -> {"detail": "<machine readable code>"}
 
 Stdlib only, like yanyi_client.py. The service decodes any container itself,
