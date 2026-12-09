@@ -1,7 +1,7 @@
 """Benchmark the running service over HTTP against the stt-eval corpus.
 
     .venv\Scripts\python.exe bench.py --eval-dir D:\dev\jobs\...\stt-eval \
-        --url http://100.90.84.34:8790 --token-env STT_FUNASR_TOKEN
+        --url http://127.0.0.1:8790 --token-env STT_FUNASR_TOKEN
 
 The corpus (clips, references) is not in this repo; --eval-dir points at the
 extracted stt-eval folder, whose score.py supplies the error-rate tokenizer so
@@ -42,7 +42,7 @@ def pct(values, q):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--eval-dir", required=True)
-    ap.add_argument("--url", default="http://100.90.84.34:8790")
+    ap.add_argument("--url", default="http://127.0.0.1:8790")
     ap.add_argument("--token-env", default="STT_FUNASR_TOKEN")
     ap.add_argument("--out", default="bench_out")
     args = ap.parse_args()

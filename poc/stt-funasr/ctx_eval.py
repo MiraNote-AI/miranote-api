@@ -103,7 +103,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--eval-dir", required=True)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--url", default="http://100.90.84.34:8790")
+    ap.add_argument("--url", default="http://127.0.0.1:8790")
     ap.add_argument("--token-env", default="STT_FUNASR_TOKEN")
     args = ap.parse_args()
     eval_dir, out_dir = Path(args.eval_dir), Path(args.out)
