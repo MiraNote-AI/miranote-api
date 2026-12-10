@@ -71,10 +71,16 @@ class ScriptedModel:
 
 def _text_service(reached):
     """The text routes the chat calls, behind the gate with the metered map
-    poc/text-clean-expand/main.py installs (/expand and /polish meter
-    `expand`; /clean is not metered)."""
+    poc/text-clean-expand/main.py installs (/clean, /expand and /polish all
+    meter `expand`; api #151 follow-up). The chatbot's text_client attaches
+    X-Internal-Secret to every call, so the gate never charges these calls
+    separately from the turn's own `chat` unit (api #153 fix)."""
     app = FastAPI()
-    ai_auth.install(app, metered={"/expand": ai_auth.Metered("expand"), "/polish": ai_auth.Metered("expand")})
+    ai_auth.install(app, metered={
+        "/clean": ai_auth.Metered("expand"),
+        "/expand": ai_auth.Metered("expand"),
+        "/polish": ai_auth.Metered("expand"),
+    })
 
     def route(path, field):
         async def handler(request: Request):
@@ -169,29 +175,34 @@ def test_two_tool_calls_in_one_turn_carry_different_request_ids(svc):
     assert headers["X-Request-ID"] not in ids
 
 
-def test_a_writers_expand_and_polish_are_each_metered_as_expand(svc):
+def test_a_writers_tool_calls_do_not_draw_from_the_expand_bucket(svc):
+    """The turn is already metered as chat; a forwarded tool call must not
+    also charge the text service's own expand bucket (api #153 fix)."""
     chat, reached, accounts = svc
     headers = accounts.headers()
     chat([
-        _calls(_call("c1", "expand_text", {"text": "a note"})),
-        _calls(_call("c2", "polish_text", {"text": "a note"})),
+        _calls(_call("c1", "clean_text", {"text": "mesy note"})),
+        _calls(_call("c2", "expand_text", {"text": "a note"})),
+        _calls(_call("c3", "polish_text", {"text": "a note"})),
         _says("Done."),
     ], headers, notes=[])
+    assert [r["path"] for r in reached] == ["/clean", "/expand", "/polish"]
     assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok", "beta": False}
-    assert accounts.statuses("expand") == ["ok", "ok"]
-    assert {accounts.rows[r["X-Request-ID"]]["feature"] for r in reached} == {"expand"}
+    assert accounts.statuses("expand") == []
 
 
-def test_a_writer_over_the_expand_cap_gets_the_quota_as_a_tool_error(svc):
+def test_a_writer_over_the_expand_cap_can_still_use_a_text_tool(svc):
+    """Tool calls do not draw from expand (api #153 fix), so a writer
+    already out of that cap must not be blocked from a chat tool call."""
     chat, reached, accounts = svc
     accounts.caps = {"expand": 0}
     headers = accounts.headers()
-    body = chat([_calls(_call("c1", "expand_text", {"text": "a note"})), _says("I could not finish it.")], headers, notes=[])
-    assert reached == []
-    error = json.loads(body["tool_trace"][0]["result_preview"])["error"]
-    assert error.startswith("text service returned 429") and '"quota"' in error
+    body = chat([_calls(_call("c1", "expand_text", {"text": "a note"})), _says("Expanded.")], headers, notes=[])
+    assert [r["path"] for r in reached] == ["/expand"]
+    assert json.loads(body["tool_trace"][0]["result_preview"]) == {"original": "a note", "expanded": "a note (done)"}
     # The chat turn still answered, so its own unit is charged.
     assert accounts.statuses("chat") == ["ok"]
+    assert accounts.statuses("expand") == []
 
 
 def _look_then_edit():

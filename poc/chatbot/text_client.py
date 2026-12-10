@@ -12,9 +12,17 @@ interaction is needed here.
 The text service sits behind ai_auth, like /chat, and answers 401 to a call
 without a token. /chat hands each turn a client for its caller
 (for_caller), so a text tool runs as the person chatting.
+
+The turn is already metered as "chat"; a tool call must not also draw from
+the text service's own "expand" bucket, so each call also carries
+X-Internal-Secret (ACCOUNTS_INTERNAL_SECRET, the same secret every AI
+service already holds to call the accounts service) so ai_auth's gate
+skips metering it. The caller's own Authorization header still goes
+through, so rate limiting and sign-in checks apply as usual.
 """
 from __future__ import annotations
 
+import os
 import uuid
 from typing import Any, Dict, Optional
 
@@ -47,6 +55,9 @@ class TextClient:
         headers = {"X-Request-ID": str(uuid.uuid4())}
         if self._authorization:
             headers["Authorization"] = self._authorization
+        secret = os.environ.get("ACCOUNTS_INTERNAL_SECRET", "").strip()
+        if secret:
+            headers["X-Internal-Secret"] = secret
         try:
             resp = httpx.post(url, json=payload, headers=headers, timeout=self._timeout)
         except httpx.RequestError as e:

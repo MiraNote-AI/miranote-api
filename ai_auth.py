@@ -42,11 +42,19 @@ Environment: ACCOUNTS_URL (default http://127.0.0.1:8007),
 ACCOUNTS_INTERNAL_SECRET (same value as the accounts service), and
 ACCEPT_BETA_TOKENS (1/0). Like BETA_TOKENS they live in the repo root .env,
 which beta_auth loads.
+
+A request also carrying a valid X-Internal-Secret (ACCOUNTS_INTERNAL_SECRET)
+skips reserve/settle on a metered route: another AI service has already
+metered the call under its own feature (chatbot forwarding a tool call to
+text-clean-expand under the turn's "chat" charge) and attaches it so the
+same unit is not billed twice. The caller's own Authorization header still
+goes through the usual checks above it.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import threading
@@ -209,6 +217,15 @@ def _internal_headers() -> Dict[str, str]:
     if not secret:
         raise AccountsUnavailable("ACCOUNTS_INTERNAL_SECRET is not set")
     return {"X-Internal-Secret": secret}
+
+
+def _is_internal_call(request) -> bool:
+    """True when another AI service attached the same secret it uses to
+    call the accounts service (same trust boundary: server-side only,
+    never sent to a client)."""
+    secret = os.environ.get("ACCOUNTS_INTERNAL_SECRET", "").strip()
+    header = request.headers.get("X-Internal-Secret")
+    return bool(secret) and bool(header) and hmac.compare_digest(header.encode(), secret.encode())
 
 
 def reserve(user_id: uuid.UUID, feature: str, request_id: uuid.UUID, model: str) -> httpx.Response:
@@ -397,6 +414,9 @@ def install(
             if spec is None or request.method != "POST" or (spec.applies is not None and not spec.applies(request)):
                 return await call_next(request)
 
+            if _is_internal_call(request):
+                return await call_next(request)
+
             # Every beta caller shares one bucket per route (api #41): no
             # per-caller identity to check or lock, just a flat daily cap.
             request_id = _request_id(request.headers.get("X-Request-ID"))
@@ -433,6 +453,9 @@ def install(
                 return _reject(503, "accounts_unavailable", "sign-in service unavailable, try again shortly")
             if not exists:
                 return _reject(401, "unknown_user", "this account no longer exists; sign in again")
+            return await call_next(request)
+
+        if _is_internal_call(request):
             return await call_next(request)
 
         request_id = _request_id(request.headers.get("X-Request-ID"))
