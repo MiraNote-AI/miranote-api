@@ -38,7 +38,7 @@ from typing import Literal, Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 import budget
@@ -200,6 +200,13 @@ async def reserve_beta(body: ReserveBetaRequest, request: Request):
         paused = await budget.paused(conn, body.feature, request.app.state.budgets, now)
         if paused is not None:
             return JSONResponse(paused, status_code=503)
+
+        # Every beta caller shares one counter per feature (no user row to
+        # lock): serialize check-then-insert on (beta, feature) so parallel
+        # calls cannot all pass the quota check before any insert commits.
+        # Transaction-scoped, so it is released at commit/rollback and is
+        # safe under a transaction-mode pooler (db.py).
+        await conn.execute(select(func.pg_advisory_xact_lock(func.hashtext("beta"), func.hashtext(body.feature))))
 
         quota = await budget.beta_quota(conn, body.feature, body.units, request.app.state.beta_caps, now)
         if quota is not None:

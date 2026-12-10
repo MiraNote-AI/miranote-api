@@ -319,8 +319,8 @@ class Ticket:
 
 def take_ticket(request) -> Optional[Ticket]:
     """For a handler that settles later: the request's ticket, or None when
-    the call is not metered (beta token). The gate then settles only a
-    non-2xx answer (failed) and leaves a 2xx to the handler."""
+    the route is not metered. The gate then settles only a non-2xx answer
+    (failed) and leaves a 2xx to the handler."""
     ticket = getattr(request.state, "ai_ticket", None)
     if ticket is not None:
         ticket.taken = True
@@ -442,7 +442,7 @@ def install(
         print("[ai_auth] WARNING: PyJWT[crypto] is not installed -- signed-in calls will "
               "answer 503; run pip install -r requirements.txt")
     if not os.environ.get("ACCOUNTS_INTERNAL_SECRET", "").strip():
-        print("[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call "
-              "will answer 503")
+        print("[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call, "
+              "and every metered beta-token call, will answer 503")
     print("[ai_auth] gate active: user tokens via {}, beta tokens {}".format(
         accounts_url(), "accepted" if accept_beta_tokens() else "refused"))

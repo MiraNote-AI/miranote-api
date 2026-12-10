@@ -416,6 +416,16 @@ def test_a_user_request_id_colliding_with_a_beta_row_is_a_conflict(client):
     assert reserve(client, new_user(), "chat", request_id).status_code == 409
 
 
+def test_parallel_reserve_betas_cannot_overshoot_the_cap(client):
+    """Nine used of a cap of ten; eight requests at once take exactly one."""
+    main.app.state.beta_caps["expand"] = 10
+    add_beta_usage("expand", n=9)
+    with ThreadPoolExecutor(8) as pool:
+        codes = list(pool.map(lambda _: reserve_beta(client, "expand").status_code, range(8)))
+    assert sorted(codes) == [200] + [429] * 7
+    assert len(beta_ledger("expand")) == 10
+
+
 def test_settle_records_cost_for_a_beta_row(client):
     request_id = uuid.uuid4()
     reserve_beta(client, "image_generate", request_id)
