@@ -20,7 +20,8 @@ def _files():
 
 class _FunAsrStub:
     def __init__(self, payload=None, error=None):
-        self.payload = payload or {"text": "ni hao from funasr", "engine": "funasr-nano-2512"}
+        self.payload = payload or {"text": "ni hao um from funasr", "clean": "ni hao from funasr",
+                                   "engine": "qwen3-asr-1.7b+ctx"}
         self.error = error
         self.calls = []
 
@@ -59,15 +60,17 @@ def _post(client, **params):
                        params={"with_emotion": "false", **params})
 
 
-def test_funasr_text_is_returned_and_corrected(funasr_app):
+def test_funasr_text_is_returned_unchanged_with_clean(funasr_app):
     client, _, stub = funasr_app
-    r = _post(client)
+    r = _post(client)          # correct defaults to true; the service text still skips it
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["engine"] == "funasr"
     assert body["fallback_from"] is None
-    assert body["raw_text"] == "ni hao from funasr"
-    assert body["corrected_text"] == "corrected: ni hao from funasr"
+    assert body["raw_text"] == "ni hao um from funasr"
+    assert body["clean_text"] == "ni hao from funasr"
+    assert body["corrected_text"] is None
+    assert body["correction_status"] == "skipped"
     assert stub.calls[0]["base_url"] == "http://pc.example:8790"
     assert stub.calls[0]["token"] == "pc-token"
 
@@ -94,6 +97,15 @@ def test_any_failure_falls_back_to_whisper(funasr_app, error):
     assert body["engine"] == "whisper"
     assert body["fallback_from"] == "funasr"
     assert body["raw_text"] == "hello world"
+    assert body["clean_text"] is None
+
+
+def test_whisper_fallback_is_still_corrected(funasr_app):
+    client, _, stub = funasr_app
+    stub.error = RuntimeError("service down")
+    body = _post(client).json()
+    assert body["engine"] == "whisper"
+    assert body["corrected_text"] == "corrected: hello world"
 
 
 def test_funasr_needs_url_and_token(monkeypatch):

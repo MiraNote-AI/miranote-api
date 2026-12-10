@@ -20,7 +20,7 @@ Wire contract (see poc/stt-funasr/service.py):
     200 -> {"text": str, "clean": str, "engine": str, "duration_s": float,
             "latency_s": float, "retrieved": int, "latencies": {...}}
     `text` is the transcript; `clean` is the same with fillers and stutter
-    repeats removed by rule (not used by this backend yet).
+    repeats removed by rule (passed through as `clean_text`).
     non-200 -> {"detail": "<machine readable code>"}
 
 Stdlib only, like yanyi_client.py. The service decodes any container itself,

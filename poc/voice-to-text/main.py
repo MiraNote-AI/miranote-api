@@ -457,6 +457,7 @@ async def transcribe(
         engine = TRANSCRIBE_ENGINE
         fallback_from: Optional[str] = None
         raw_text = ""
+        clean_text: Optional[str] = None
         language = "unknown"
         segments: list = []
 
@@ -472,6 +473,7 @@ async def transcribe(
                     history=user_ctx.history,
                 )
                 raw_text = payload["text"]
+                clean_text = payload.get("clean")
             except Exception as error:  # noqa: BLE001 -- never fail the user's request
                 # Timeout, refused, bad token, 5xx, garbage body: all the same
                 # to the user. Log it and let local Whisper answer.
@@ -526,8 +528,12 @@ async def transcribe(
                 for seg in result.get("segments", [])
             ]
 
-        # Fun-ASR output goes through the same correction pass as Whisper's.
-        if engine in ("whisper", "funasr") and correct and raw_text.strip():
+        # Only Whisper's output goes through the LLM correction pass. The
+        # self-hosted service's text is final: the same correction on top of it
+        # was measured worse (debug/stt-eval/loop3/RESULT.md: real-voice MER
+        # 3.98 -> 6.21, 10 hallucinated terms), so corrected_text stays null
+        # and clients show raw_text.
+        if engine == "whisper" and correct and raw_text.strip():
             corrected_text, correction_status = await correct_with_ai(raw_text)
 
         emotion_result: Optional[Dict[str, Any]] = None
@@ -545,6 +551,7 @@ async def transcribe(
             "fallback_from": fallback_from,
             "language": language,
             "raw_text": raw_text,
+            "clean_text": clean_text,
             "truncated": truncated,
             "corrected_text": corrected_text,
             "correction_status": correction_status,

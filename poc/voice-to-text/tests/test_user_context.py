@@ -88,6 +88,11 @@ def test_whisper_prompt_is_short_and_deduped():
     assert prompt.count("term1,") <= 1
 
 
+def test_dedupe_is_exact_and_keeps_case_variants():
+    got = uc.parse_context(_ctx(hotwords=["sticker", "Sticker", "sticker"]))
+    assert got.hotwords == ["sticker", "Sticker"]
+
+
 def test_build_messages_is_the_original_prompt_only():
     # Measured harmful (debug/stt-eval/ctx_eval/CORRECTION.md): the context
     # block was removed from the correction prompt, so build_messages takes
@@ -205,7 +210,7 @@ def test_funasr_gets_user_hotwords_and_fallback_gets_the_prompt(stub_emotion, mo
 
     monkeypatch.setattr(main, "funasr_transcribe", funasr)
     client = TestClient(main.app, headers={"Authorization": "Bearer test-token"})
-    ctx = _ctx(hotwords=["Alpha", "alpha", "Beta"], corrections=[{"from": "x", "to": "Gamma"}],
+    ctx = _ctx(hotwords=["Alpha", "Alpha", "Beta"], corrections=[{"from": "x", "to": "Gamma"}],
                history="page so far")
 
     r = _post(client, ctx, correct="false")
@@ -222,14 +227,14 @@ def test_funasr_gets_user_hotwords_and_fallback_gets_the_prompt(stub_emotion, mo
 
 def test_asr_hotwords_order_is_corrections_then_lexicon_then_capped():
     ctx = uc.parse_context(_ctx(
-        hotwords=["L1", "L2", "l1", "L3"],
+        hotwords=["L1", "L2", "L1", "L3"],
         corrections=[{"from": "a", "to": "C1"}, {"from": "b", "to": "L2"}]))
     assert ctx.asr_hotwords() == ["C1", "L2", "L1", "L3"]
     assert ctx.asr_hotwords(3) == ["C1", "L2", "L1"]
     assert ctx.asr_hotwords(0) == []
 
 
-def test_full_lexicon_reaches_funasr_and_correction_gets_none(stub_emotion, monkeypatch):
+def test_full_lexicon_reaches_funasr_and_correction_is_not_called(stub_emotion, monkeypatch):
     # Retrieval now runs service-side, so the backend sends the caller's full
     # lexicon (up to user_context.MAX_HOTWORDS) rather than only its head.
     monkeypatch.setenv("BETA_TOKENS", "test-token")
@@ -254,4 +259,4 @@ def test_full_lexicon_reaches_funasr_and_correction_gets_none(stub_emotion, monk
     ctx = _ctx(hotwords=lex, corrections=[{"from": "x", "to": "Fix1"}, {"from": "y", "to": "Fix2"}])
     assert _post(client, ctx).status_code == 200
     assert sent[0] == ["Fix1", "Fix2"] + lex
-    assert "lex59" not in texts[0] and "Fix1" not in texts[0]
+    assert texts == []          # the service text skips the correction pass entirely

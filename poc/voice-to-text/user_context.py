@@ -83,13 +83,10 @@ def _clean(value: Any) -> Optional[str]:
 
 
 def _dedupe(words: List[str]) -> List[str]:
-    seen, out = set(), []
-    for word in words:
-        key = word.lower()
-        if key not in seen:
-            seen.add(key)
-            out.append(word)
-    return out
+    # Exact match only: case variants ("sticker", "Sticker") stay separate
+    # terms, as in the profiles the self-hosted STT was measured with
+    # (debug/stt-eval/loop2); folding them changed its retrieval on 5/241 clips.
+    return list(dict.fromkeys(words))
 
 
 def _size(hotwords: List[str], corrections: List[Tuple[str, str]]) -> int:

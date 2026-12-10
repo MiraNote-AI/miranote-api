@@ -113,7 +113,13 @@ same Mac, reached over loopback; see `../stt-funasr/`. It decodes once, picks
 the request's hotwords that match what it heard, decodes again with those
 terms and the page's preceding text as context, and keeps only the context
 edits that sound like the audio (see "Per-user context" below). Its `text`
-goes through the same LLM correction pass as Whisper's (`correct=false` skips it).
+is final and comes back as `raw_text` unchanged: the LLM correction pass is
+skipped (`corrected_text` `null`, `correction_status` `"skipped"`, whatever
+`correct` says), because the same pass on top of this transcript was measured
+worse (`debug/stt-eval/loop3/RESULT.md`: real-voice MER 3.98 -> 6.21, 10
+hallucinated terms). Correction still runs on the Whisper fallback. The
+service's rule cleanup comes back alongside as `clean_text` (fillers and
+stutter repeats removed); it is `null` when Whisper answered.
 
 The service can be stopped, so **any** failure (timeout, refused, bad token,
 5xx, malformed body) is logged and that request is answered by local Whisper
@@ -164,7 +170,7 @@ by order (first items are kept), so send the most important first:
 | `history` | last 300 characters |
 | whole field | 16 KB (UTF-8); if over, items are dropped from the tail of the longer list |
 
-Duplicates (case-insensitive) are removed. Only a structurally broken field is
+Exact duplicates are removed; case variants are kept. Only a structurally broken field is
 an error: invalid JSON, a non-object, `hotwords` not a list, `corrections`
 not a list, or `history` not a string answers **400** with `{"detail": "Bad context field: ..."}`. A field
 over 1 MB is also a 400. An absent or blank field behaves exactly as before.
@@ -330,7 +336,7 @@ Response:
 | Value     | `corrected_text` | When |
 |-----------|------------------|------|
 | `ok`      | LLM-corrected string | LLM call succeeded |
-| `skipped` | `null`               | `correct=false`, or no `LLM_API_KEY`, or `raw_text` is empty |
+| `skipped` | `null`               | `correct=false`, or no `LLM_API_KEY`, or `raw_text` is empty, or the self-hosted service answered (`funasr` engine) |
 | `failed`  | `null`               | LLM call errored after retries (rate-limit exhausted, quota, network, ...). Server stderr logs the underlying error. |
 
 Clients that just want "best available text" should read `corrected_text

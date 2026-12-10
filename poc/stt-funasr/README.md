@@ -65,8 +65,8 @@ Response: `{"text", "clean", "engine", "duration_s", "latency_s",
 "retrieved", "latencies"}`.
 
 - `text`: the transcript (D_new, step 4).
-- `clean`: `text` after the rule cleanup (step 5). Not used by voice-to-text
-  yet.
+- `clean`: `text` after the rule cleanup (step 5). voice-to-text returns it
+  as `clean_text` next to `raw_text` (= `text`, with no LLM correction).
 - `retrieved`: count of hotwords retrieval kept for h1.
 - `latencies`: per-stage seconds, e.g. `{"h0": 2.5, "retrieval": 0.05,
   "h1": 2.6, "gate": 0.01}` (short or context-free clips report only `h0`
