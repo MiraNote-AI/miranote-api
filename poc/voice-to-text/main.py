@@ -32,7 +32,7 @@ load_dotenv()
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "medium")
 
 # Which engine answers /transcribe. "whisper" runs the local model; "yanyi"
-# calls the hosted YanYi API; "funasr" calls our self-hosted Fun-ASR-Nano
+# calls the hosted YanYi API; "funasr" calls our self-hosted Qwen3-ASR
 # service (poc/stt-funasr) and falls back to local Whisper when it cannot answer. Deliberately a restart-time choice rather than a
 # per-request one: the two engines have different operational costs, and the
 # point of selecting one is that the other stops being paid for.
@@ -56,7 +56,7 @@ if TRANSCRIBE_ENGINE == "yanyi" and not YANYI_API_KEY:
         "transcription would fail with 401 one caller at a time."
     )
 
-# Self-hosted Fun-ASR-Nano, reached over loopback (same Mac as this backend).
+# Self-hosted STT service (Qwen3-ASR), reached over loopback (same Mac as this backend).
 # The service can be stopped, so the timeout is short: a failed call hands
 # the request to Whisper, which needs the rest of the client's 110s budget.
 STT_FUNASR_URL = os.getenv("STT_FUNASR_URL", "http://127.0.0.1:8790").strip()
@@ -469,6 +469,7 @@ async def transcribe(
                     token=STT_FUNASR_TOKEN,
                     timeout=STT_FUNASR_TIMEOUT,
                     hotwords=user_ctx.asr_hotwords(user_context.MAX_HOTWORDS),
+                    history=user_ctx.history,
                 )
                 raw_text = payload["text"]
             except Exception as error:  # noqa: BLE001 -- never fail the user's request

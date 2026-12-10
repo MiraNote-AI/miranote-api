@@ -31,7 +31,7 @@ def test_absent_or_blank_context_is_empty():
 
 
 def test_hotword_count_and_length_limits_truncate_silently():
-    words = [f"w{i}" for i in range(300)]
+    words = [f"w{i}" for i in range(600)]
     words.insert(0, "x" * 41)        # too long: dropped, not an error
     words.insert(1, "   ")           # empty: dropped
     got = uc.parse_context(_ctx(hotwords=words))
@@ -65,10 +65,19 @@ def test_total_size_is_cut_to_16kb_by_order():
 
 @pytest.mark.parametrize("raw", [
     "not json", "[1, 2]", '"str"', '{"hotwords": "abc"}', '{"corrections": {"a": 1}}',
+    '{"history": ["a"]}',
 ])
 def test_malformed_context_raises(raw):
     with pytest.raises(uc.ContextError):
         uc.parse_context(raw)
+
+
+def test_history_keeps_the_last_300_chars():
+    got = uc.parse_context(_ctx(history="  " + "a" * 100 + "b" * 300 + " "))
+    assert got.history == "b" * 300
+    assert uc.parse_context(_ctx(history="short")).history == "short"
+    assert uc.parse_context(_ctx(history="x"))           # history alone is context
+    assert uc.parse_context(_ctx(hotwords=["A"])).history == ""
 
 
 def test_whisper_prompt_is_short_and_deduped():
@@ -163,15 +172,16 @@ def test_lang_auto_also_gets_the_prompt(app):
 def test_context_never_reaches_the_logs(app, capsys, caplog):
     client, _, _, _ = app
     caplog.set_level(logging.DEBUG)
-    ctx = _ctx(hotwords=[SECRET], corrections=[{"from": "Frobnitz", "to": "Gadgetron"}])
+    ctx = _ctx(hotwords=[SECRET], corrections=[{"from": "Frobnitz", "to": "Gadgetron"}],
+               history="Wibblethorpe")
     assert _post(client, ctx).status_code == 200
     # also on the failure path
     assert _post(client, ctx + "garbage").status_code == 400
     out = capsys.readouterr()
     text = out.out + out.err + caplog.text
-    for secret in (SECRET, "Frobnitz", "Gadgetron"):
+    for secret in (SECRET, "Frobnitz", "Gadgetron", "Wibblethorpe"):
         assert secret not in text
-    assert "hotwords=1 corrections=1" in text
+    assert "hotwords=1 corrections=1 history_chars=12" in text
 
 
 def test_funasr_gets_user_hotwords_and_fallback_gets_the_prompt(stub_emotion, monkeypatch):
@@ -195,11 +205,13 @@ def test_funasr_gets_user_hotwords_and_fallback_gets_the_prompt(stub_emotion, mo
 
     monkeypatch.setattr(main, "funasr_transcribe", funasr)
     client = TestClient(main.app, headers={"Authorization": "Bearer test-token"})
-    ctx = _ctx(hotwords=["Alpha", "alpha", "Beta"], corrections=[{"from": "x", "to": "Gamma"}])
+    ctx = _ctx(hotwords=["Alpha", "alpha", "Beta"], corrections=[{"from": "x", "to": "Gamma"}],
+               history="page so far")
 
     r = _post(client, ctx, correct="false")
     assert r.json()["engine"] == "funasr"
     assert calls[0]["hotwords"] == ["Gamma", "Alpha", "Beta"]   # correction target first, deduped
+    assert calls[0]["history"] == "page so far"
 
     r = _post(client, ctx, correct="false")                      # PC down -> Whisper
     assert r.json()["fallback_from"] == "funasr"
@@ -243,30 +255,3 @@ def test_full_lexicon_reaches_funasr_and_correction_gets_none(stub_emotion, monk
     assert _post(client, ctx).status_code == 200
     assert sent[0] == ["Fix1", "Fix2"] + lex
     assert "lex59" not in texts[0] and "Fix1" not in texts[0]
-
-
-# ---- service-side merge (user first, defaults after, capped) ----
-
-def _load_stt_service():
-    import importlib.util
-    import sys
-    from pathlib import Path
-    service_dir = Path(__file__).resolve().parents[2] / "stt-funasr"
-    sys.path.insert(0, str(service_dir))
-    try:
-        spec = importlib.util.spec_from_file_location("stt_service", service_dir / "service.py")
-        svc = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(svc)
-    finally:
-        sys.path.remove(str(service_dir))
-    return svc
-
-
-def test_service_merge_puts_user_words_first_and_caps():
-    svc = _load_stt_service()
-    assert svc.merge_hotwords(["D1", "d2"], ["U1", "D1"]) == ["U1", "D1", "d2"]
-    assert svc.MAX_HOTWORDS == 80
-    user = [f"u{i}" for i in range(50)]
-    merged = svc.merge_hotwords([f"d{i}" for i in range(60)], user)
-    assert merged[:50] == user and len(merged) == 80      # defaults fill to the cap
-    assert svc.merge_hotwords(["D1"], [f"u{i}" for i in range(200)]) == [f"u{i}" for i in range(80)]

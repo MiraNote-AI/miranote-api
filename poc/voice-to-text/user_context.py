@@ -3,13 +3,15 @@
 The iOS app builds this on the device and sends it with each /transcribe call
 as the optional multipart field `context`:
 
-    {"hotwords": ["MiraNote", ...], "corrections": [{"from": "TJ", "to": "Trader Joe's"}]}
+    {"hotwords": ["MiraNote", ...], "corrections": [{"from": "TJ", "to": "Trader Joe's"}],
+     "history": "<text already on the page before this recording>"}
 
 The server uses it for that request only. It is never stored, and never
 logged: callers may log counts() and nothing else from this module.
 
-Limits (see README.md): hotwords <= 200 items, corrections <= 100 pairs, every
-string 1-40 characters, the whole field <= 16 KB. Over the limit is cut by
+Limits (see README.md): hotwords <= 500 items, corrections <= 100 pairs, every
+string 1-40 characters, history the last 300 characters, the whole field
+<= 16 KB. Over the limit is cut by
 order -- first items matter most -- and silently; only a structurally broken
 field is an error (ContextError, answered with HTTP 400).
 
@@ -22,9 +24,10 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
-MAX_HOTWORDS = 200
+MAX_HOTWORDS = 500
 MAX_CORRECTIONS = 100
 MAX_TERM_CHARS = 40
+MAX_HISTORY_CHARS = 300
 MAX_FIELD_BYTES = 16 * 1024
 # Refuse to even parse something absurd; a legitimate field is under 16 KB.
 MAX_RAW_BYTES = 1024 * 1024
@@ -43,12 +46,14 @@ class ContextError(ValueError):
 class UserContext:
     hotwords: List[str] = field(default_factory=list)
     corrections: List[Tuple[str, str]] = field(default_factory=list)
+    history: str = ""
 
     def __bool__(self) -> bool:
-        return bool(self.hotwords or self.corrections)
+        return bool(self.hotwords or self.corrections or self.history)
 
     def counts(self) -> str:
-        return f"hotwords={len(self.hotwords)} corrections={len(self.corrections)}"
+        return (f"hotwords={len(self.hotwords)} corrections={len(self.corrections)} "
+                f"history_chars={len(self.history)}")
 
     def asr_hotwords(self, limit: Optional[int] = None) -> List[str]:
         """Terms to bias an ASR engine toward, best first, deduped: the targets
@@ -109,10 +114,13 @@ def parse_context(raw: Optional[str]) -> UserContext:
         raise ContextError("context must be a JSON object")
     raw_hot = data.get("hotwords", [])
     raw_cor = data.get("corrections", [])
+    raw_history = data.get("history", "")
     if not isinstance(raw_hot, list):
         raise ContextError("context.hotwords must be a list of strings")
     if not isinstance(raw_cor, list):
         raise ContextError("context.corrections must be a list of {from, to} objects")
+    if not isinstance(raw_history, str):
+        raise ContextError("context.history must be a string")
 
     hotwords = _dedupe([w for w in (_clean(x) for x in raw_hot) if w])[:MAX_HOTWORDS]
     corrections: List[Tuple[str, str]] = []
@@ -130,4 +138,6 @@ def parse_context(raw: Optional[str]) -> UserContext:
             hotwords.pop()
         else:
             corrections.pop()
-    return UserContext(hotwords, corrections)
+    # Text right before the recording matters most, so keep the tail.
+    history = raw_history.strip()[-MAX_HISTORY_CHARS:]
+    return UserContext(hotwords, corrections, history)

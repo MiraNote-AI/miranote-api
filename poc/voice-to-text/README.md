@@ -51,7 +51,7 @@ so it works offline once the page is loaded.
 
 `/transcribe` is served by one of three engines (`whisper`, `yanyi`, `funasr`),
 chosen at startup with `TRANSCRIBE_ENGINE`; the table compares the first two,
-`funasr` is described under "Using the self-hosted Fun-ASR service":
+`funasr` is described under "Using the self-hosted STT service":
 
 | | `whisper` (default) | `yanyi` |
 |---|---|---|
@@ -99,7 +99,7 @@ so the `/v1/user/*` quota endpoints answer `token_invalid`. There is no way to
 read remaining budget from here; an exhausted account first shows up as a 402
 with detail `budget_exhausted`.
 
-### Using the self-hosted Fun-ASR service
+### Using the self-hosted STT service (`funasr` engine)
 
 ```bash
 TRANSCRIBE_ENGINE=funasr
@@ -108,10 +108,12 @@ STT_FUNASR_TOKEN=<token configured for the service>
 STT_FUNASR_TIMEOUT=25
 ```
 
-Fun-ASR-Nano runs on this same Mac, reached over loopback; see
-`../stt-funasr/`, which also runs retrieval-then-bias personalisation over
-a request's hotwords (see "Per-user context" below). The raw transcript goes
-through the same LLM correction pass as Whisper's (`correct=false` skips it).
+The engine name is historical: the service now runs Qwen3-ASR-1.7B on this
+same Mac, reached over loopback; see `../stt-funasr/`. It decodes once, picks
+the request's hotwords that match what it heard, decodes again with those
+terms and the page's preceding text as context, and keeps only the context
+edits that sound like the audio (see "Per-user context" below). Its `text`
+goes through the same LLM correction pass as Whisper's (`correct=false` skips it).
 
 The service can be stopped, so **any** failure (timeout, refused, bad token,
 5xx, malformed body) is logged and that request is answered by local Whisper
@@ -136,41 +138,47 @@ string:
 ```json
 {
   "hotwords": ["MiraNote", "Trader Joe's", "onboarding"],
-  "corrections": [{"from": "TJ", "to": "Trader Joe's"}]
+  "corrections": [{"from": "TJ", "to": "Trader Joe's"}],
+  "history": "text already on the page before this recording"
 }
 ```
 
 - `hotwords`: the user's frequent names, places, brand words, and English words
-  that appear inside Chinese text. Up to 200, most important first (the funasr
+  that appear inside Chinese text. Up to 500, most important first (the funasr
   engine sends the whole list and its own retrieval step picks the terms
   relevant to this clip, see below).
 - `corrections`: pairs the user fixed by hand on earlier transcripts
   (`from` = what the engine heard, `to` = what they meant). Most recent or most
   repeated first.
+- `history`: the text on the page just before where this recording goes. Only
+  the last 300 characters are kept.
 
 Limits. Anything over is cut **silently**
 by order (first items are kept), so send the most important first:
 
 | | limit |
 |---|---|
-| `hotwords` | 200 items |
+| `hotwords` | 500 items |
 | `corrections` | 100 pairs |
 | each string | 1-40 characters; empty or longer strings are dropped, not shortened |
+| `history` | last 300 characters |
 | whole field | 16 KB (UTF-8); if over, items are dropped from the tail of the longer list |
 
 Duplicates (case-insensitive) are removed. Only a structurally broken field is
-an error: invalid JSON, a non-object, `hotwords` not a list, or `corrections`
-not a list answers **400** with `{"detail": "Bad context field: ..."}`. A field
+an error: invalid JSON, a non-object, `hotwords` not a list, `corrections`
+not a list, or `history` not a string answers **400** with `{"detail": "Bad context field: ..."}`. A field
 over 1 MB is also a 400. An absent or blank field behaves exactly as before.
 
 Where it goes:
 
 | stage | use |
 |---|---|
-| `funasr` engine | the full lexicon, up to `user_context.MAX_HOTWORDS` (200) terms: the `to` side of each correction first, then `hotwords` in the order sent, deduped. The service runs phonetic retrieval over this list against what it actually heard and biases decoding toward only the terms it retrieved -- see `../stt-funasr/README.md` |
+| `funasr` engine | the full lexicon, up to `user_context.MAX_HOTWORDS` (500) terms: the `to` side of each correction first, then `hotwords` in the order sent, deduped. The service runs phonetic retrieval over this list against what it actually heard and biases decoding toward only the terms it retrieved -- see `../stt-funasr/README.md`. `history` goes along as the service's preceding-text context |
 | Whisper (engine, or fallback when the service is down) | the same terms as a short `initial_prompt` (at most 40 terms / 200 characters) |
 | LLM correction pass | **not used.** Measured harmful (`debug/stt-eval/ctx_eval/CORRECTION.md`): a text-only correction model has no access to the audio, so it cannot tell "this is a word this user sometimes uses" from "this is the word in this recording" -- every traceable case of the context block changing a word inserted a vocabulary term the speaker did not say. The correction prompt is the original one, unchanged by context |
 | `yanyi` engine | ignored |
+
+`history` is used by the `funasr` engine only.
 
 Example:
 

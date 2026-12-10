@@ -153,10 +153,12 @@ def server(tmp_path):
 
 def test_client_success_sends_bearer_and_multipart(server):
     url, audio = server
-    out = funasr_client.transcribe(audio, base_url=url, token="tok", hotwords=["MiraNote"])
+    out = funasr_client.transcribe(audio, base_url=url, token="tok", hotwords=["MiraNote"],
+                                   history="earlier text")
     assert out["text"] == "hi there"
     assert _Handler.seen["auth"] == "Bearer tok"
     assert b'name="hotwords"' in _Handler.seen["body"] and b"MiraNote" in _Handler.seen["body"]
+    assert b'name="history"\r\n\r\nearlier text\r\n' in _Handler.seen["body"]
     assert b'name="file"' in _Handler.seen["body"]
 
 

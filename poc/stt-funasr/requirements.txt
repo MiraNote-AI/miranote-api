@@ -1,16 +1,17 @@
-# torch/torchaudio: Apple Silicon MPS build (default PyPI wheel), see README.md.
+# Service venv (.venv). Pins match the measured eval venvs (debug/stt-eval
+# loop2 .venv-qwen for Qwen3-ASR).
+# qwen-asr pins transformers==4.57.6 and accelerate==1.12.0 itself.
 torch==2.15.0
-torchaudio==2.11.1
-funasr==1.4.29
-transformers==5.26.0
+qwen-asr==0.0.6
 fastapi>=0.110
 uvicorn[standard]>=0.29
 python-multipart>=0.0.9
 python-dotenv>=1.0
 imageio-ffmpeg>=0.5
 soundfile==0.14.0
+numpy==2.5.5
 huggingface_hub
-# retrieval.py: phonetic matching for hotword retrieval (RESULT_final.md)
+# retrieval.py / phones.py: phonetic matching (RESULT_final.md, loop2 gate)
 g2p-en==2.1.0
 pypinyin==0.55.0
 rapidfuzz==3.14.7
@@ -21,3 +22,4 @@ cn2an
 opencc-python-reimplemented
 num2words
 requests
+jieba

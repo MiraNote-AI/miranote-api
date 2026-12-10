@@ -1,4 +1,4 @@
-"""Client for the self-hosted Fun-ASR-Nano service (poc/stt-funasr).
+"""Client for the self-hosted STT service (poc/stt-funasr, Qwen3-ASR-1.7B).
 
 One of the engines behind /transcribe (TRANSCRIBE_ENGINE=funasr). The service
 runs on this same Mac, reached over loopback, so unlike YanYi it can simply be
@@ -9,14 +9,18 @@ Wire contract (see poc/stt-funasr/service.py):
 
     POST <base_url>/transcribe
     Authorization: Bearer <token>
-    multipart/form-data: file=<audio>, [hotwords=<word> ...], [language=<hint>]
+    multipart/form-data: file=<audio>, [hotwords=<word> ...], [history=<text>],
+                         [language=<hint>]
 
     `hotwords` is the caller's per-user lexicon; the service runs retrieval
     over it and only this module's caller needs to know that -- this client
-    just forwards whatever list it is given.
+    just forwards whatever list it is given. `history` is the text already on
+    the page before this recording (the service keeps its last 300 chars).
 
-    200 -> {"text": str, "engine": str, "duration_s": float, "latency_s": float,
-            "retrieved": int, "fallback": bool, "latencies": {...}}
+    200 -> {"text": str, "clean": str, "engine": str, "duration_s": float,
+            "latency_s": float, "retrieved": int, "latencies": {...}}
+    `text` is the transcript; `clean` is the same with fillers and stutter
+    repeats removed by rule (not used by this backend yet).
     non-200 -> {"detail": "<machine readable code>"}
 
 Stdlib only, like yanyi_client.py. The service decodes any container itself,
@@ -68,11 +72,14 @@ def transcribe(
     timeout: float = 25.0,
     hotwords: Optional[Iterable[str]] = None,
     language: Optional[str] = None,
+    history: str = "",
 ) -> Dict[str, Any]:
     """POST one recording to the Fun-ASR service and return its JSON body."""
     with open(audio_path, "rb") as handle:
         audio = handle.read()
     fields = [("hotwords", w) for w in (hotwords or [])]
+    if history:
+        fields.append(("history", history))
     if language:
         fields.append(("language", language))
     body, content_type = _multipart(fields, os.path.basename(audio_path), audio)

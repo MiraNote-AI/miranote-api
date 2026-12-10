@@ -1,48 +1,51 @@
-# stt-funasr: self-hosted Fun-ASR-Nano speech-to-text with per-user retrieval
+# stt-funasr: self-hosted speech-to-text (Qwen3-ASR + context + phonetic gate)
 
-A FastAPI service that runs Fun-ASR-Nano-2512 (+ SenseVoice-Small for
-retrieval) on this Mac and serves transcription to the voice-to-text backend
-over loopback. The backend selects it with `TRANSCRIBE_ENGINE=funasr` (see
-`../voice-to-text/README.md`) and falls back to local Whisper whenever this
-service cannot answer.
+A FastAPI service that runs Qwen3-ASR-1.7B on this Mac and serves
+transcription to the voice-to-text backend over loopback. The backend selects
+it with `TRANSCRIBE_ENGINE=funasr` (see `../voice-to-text/README.md`) and falls
+back to local Whisper whenever this service cannot answer.
 
-Why this engine: the 2026-12 bake-off (zh/en code-switching, 72 clips) put
-Fun-ASR-Nano at 5.7% mixed error rate on real speech and 3.8% with hotwords,
-against 13% for the production Whisper path.
+The directory, engine name, env names and launchd label still say "funasr":
+they predate the switch from Fun-ASR-Nano to Qwen3-ASR and are kept so the
+deployed contract does not change.
 
 ## Method
 
-When a request carries the caller's per-user hotwords (up to ~200 terms),
-this runs the retrieval-then-bias method from `debug/stt-eval/SOLUTION.md`
-(a replication of the Fun-ASR report, 2509.12508, and CTC-assisted contextual
-ASR, 2411.06437 -- not our invention, ported verbatim):
+This is "D_new" from the close-the-loop eval (`debug/stt-eval/loop2/RESULT.md`,
+design in `debug/stt-eval/CLOSE_LOOP.md`), ported, not re-derived:
 
-1. Pass 1: Fun-ASR-Nano, no hotwords, plus SenseVoice-Small (a second
-   hypothesis source; the public Nano checkpoint ships without usable CTC
-   weights, so this replaces the CTC branch the papers retrieve against).
-2. Retrieval: keep up to K=20 of the request's hotwords whose phonetic
-   distance (toneless pinyin for Chinese, ARPAbet for English, see
-   `retrieval.py`) to the union of the two pass-1 hypotheses is at most 0.3.
-3. Pass 2: Fun-ASR-Nano again, hotwords = the retrieved terms only. Greedy
-   decoding, no `repetition_penalty` (damages Chinese ASR), `max_length`
-   bounded by audio duration.
-4. Fallback: if pass 2 fails a Whisper-style hallucination check
-   (`hallucination_guard.py` -- gzip compression ratio > 2.4, or more than
-   4x pass 1's length), pass 1's text is returned instead.
+1. h0: Qwen3-ASR-1.7B, no context.
+2. Retrieval: up to K=20 of the request's hotwords whose phonetic distance
+   (toneless pinyin for Chinese, ARPAbet for English, `retrieval.py`) to h0 is
+   at most 0.3.
+3. h1: Qwen3-ASR again, with the retrieved terms and the last 300 characters
+   of `history` (the text already on the page) as context.
+4. Gate (`gate.py`): h1 may change h0 only by replacing a span of at most 6
+   tokens with one that sounds alike (phone distance <= 0.7). Anything else
+   h1 changed -- the context model rewriting what was said -- is dropped.
 
-When a request carries no hotwords, it runs one pass with the shared default
-list only -- unchanged from before this method existed.
+   Clips under 1.5 s skip steps 3-4 and keep h0. An empty context (no
+   retrieved terms, no history) also keeps h0 without a second decode.
+5. Cleanup (`disfluency.py`, rules only), returned as an extra field
+   `clean` -- `text` stays the step-4 transcript: pure fillers (en4, e4, a4, um, uh
+   and close variants; e2 only as a standalone token) are removed, and an
+   immediate repeat of 1-3 tokens ("wo3, wo3 jue2de" / "I I went") keeps
+   only the last copy. Same rules as the eval's `--clean` scoring view
+   (`loop2/score2.py`), except a single Chinese character doubled with
+   nothing between (gang1gang1, ma1ma1, ling2ling2) is a word and is kept,
+   and a repeat holding a term (a request hotword, or an English word inside
+   Chinese text: "AI mode, AI mode") is kept, since speakers repeat terms on
+   purpose. Discourse words (na4ge, zhe4ge, jiu4shi4) are never touched.
 
-See `debug/stt-eval/SOLUTION.md` and
-`debug/stt-eval/rep1_ctc_retrieval/RESULT_final.md` for the evidence and the
-measured numbers; K, the threshold, and the decoding config are not to be
-changed here without a new measurement in that eval.
+There is no LLM pass in this service. K, the threshold, the gate and the
+cleanup rules are not to be changed here without a new measurement in that
+eval (see Measured below).
 
 ## API
 
-`GET /health` -> `{"status": "ok", "engine": "...", "device": "mps",
-"peak_rss_mb": 1234.5}` (no auth; `status` is `loading` until both models
-are warm).
+`GET /health` -> `{"status": "ok", "engine": "qwen3-asr-1.7b+ctx", "device":
+"mps", "rss_mb": 700.0, "peak_rss_mb": 780.0}` (no auth; `status` is
+`loading` until the model is warm).
 
 `POST /transcribe` (header `Authorization: Bearer <STT_FUNASR_TOKEN>`),
 multipart form:
@@ -50,29 +53,33 @@ multipart form:
 | field | meaning |
 |---|---|
 | `file` | audio in any container ffmpeg reads (m4a, wav, webm, mp3...) |
-| `hotwords` | optional, repeatable; each value a word, a comma/newline list or a JSON array. The caller's per-user lexicon -- retrieval picks the relevant terms, see Method above |
+| `hotwords` | optional, repeatable; each value a word, a comma/newline list or a JSON array. The caller's per-user lexicon, up to 500 terms, best first -- retrieval picks the relevant ones |
 | `use_default_hotwords` | `false` to skip the shared list when `hotwords` is absent (default `true`) |
-| `language` | optional hint passed to the model; leave unset for zh/en code-switching |
-| `debug` | `true` adds `retrieved_terms` (the actual retrieved words) to the response -- for the eval harness only, never set by the production API client |
+| `history` | optional; the text before this recording on the page. Only the last 300 characters are used |
+| `language` | accepted and ignored (the method was measured with the model's own language detection) |
+| `debug` | `true` adds `retrieved_terms`, `h0` and `h1` -- for the eval harness only, never set by the production API client |
 
-Response: `{"text", "engine", "duration_s", "latency_s", "retrieved",
-"fallback", "latencies"}`.
+Hotwords and history are used for that request only and never logged.
 
-- `retrieved`: count of hotwords retrieval kept for pass 2 (0 when the
-  request had no hotwords).
-- `fallback`: true when the hallucination guard substituted pass 1's text.
-- `latencies`: per-pass seconds, e.g. `{"pass1": 0.9, "sensevoice": 0.4,
-  "pass2": 1.1}` (no-hotwords requests report only `{"pass1": ...}`).
-- `retrieved_terms` (only with `debug=true`): the retrieved words themselves.
+Response: `{"text", "clean", "engine", "duration_s", "latency_s",
+"retrieved", "latencies"}`.
+
+- `text`: the transcript (D_new, step 4).
+- `clean`: `text` after the rule cleanup (step 5). Not used by voice-to-text
+  yet.
+- `retrieved`: count of hotwords retrieval kept for h1.
+- `latencies`: per-stage seconds, e.g. `{"h0": 2.5, "retrieval": 0.05,
+  "h1": 2.6, "gate": 0.01}` (short or context-free clips report only `h0`
+  and `retrieval`).
 
 Errors carry a machine-readable `detail` (`invalid_token` 401,
 `audio_too_small` 422, `undecodable_audio` 422, `audio_too_large` 413,
 `transcribe_failed` 500).
 
 Default hotwords live in `hotwords.json` (ASCII file, non-ASCII words are
-`\uXXXX` escapes so the repo stays CJK-free). Keep it short and generic;
-per-user words belong in the request. Point `STT_FUNASR_HOTWORDS_FILE` at
-another file to override.
+`\uXXXX` escapes so the repo stays CJK-free). They are the retrieval
+candidates only when a request has no hotwords of its own. Point
+`STT_FUNASR_HOTWORDS_FILE` at another file to override.
 
 ## Setup (this Mac, Apple Silicon)
 
@@ -88,7 +95,7 @@ Create `.env` here (git-ignored; never commit it):
 STT_FUNASR_TOKEN=<long random string>
 ```
 
-The first start downloads about 2 GB of weights (cached under
+The first start downloads about 4 GB of weights (cached under
 `~/.cache/huggingface`).
 
 ## Environment
@@ -96,14 +103,14 @@ The first start downloads about 2 GB of weights (cached under
 | variable | default | |
 |---|---|---|
 | `STT_FUNASR_TOKEN` | none | required; the service refuses to start without it |
-| `STT_FUNASR_HOST` | `127.0.0.1` | bind address; only loopback is accepted -- this service is local-only on this Mac |
+| `STT_FUNASR_HOST` | `127.0.0.1` | bind address; only loopback is accepted |
 | `STT_FUNASR_PORT` | `8790` | |
-| `STT_FUNASR_DEVICE` | `auto` | `auto` tries MPS first, falls back to CPU if MPS is unavailable or fails to load/warm up (logged either way). Or force one explicitly: `mps`, `cpu` |
+| `STT_FUNASR_DEVICE` | `auto` | `auto` tries MPS first and falls back to CPU if MPS is unavailable or fails to load/warm up (logged either way). Or `mps`, `cpu` |
 | `STT_FUNASR_HOTWORDS_FILE` | `hotwords.json` | shared default list, used only when a request has no hotwords |
 | `STT_FUNASR_MAX_HOTWORDS` | 80 | cap on the shared default list |
-| `STT_FUNASR_MAX_REQUEST_HOTWORDS` | 200 | cap on a request's own hotwords before retrieval |
-| `STT_FUNASR_RETRIEVAL_K` | 20 | RESULT_final.md |
-| `STT_FUNASR_RETRIEVAL_THRESHOLD` | 0.3 | RESULT_final.md |
+| `STT_FUNASR_MAX_REQUEST_HOTWORDS` | 500 | cap on a request's own hotwords before retrieval |
+| `STT_FUNASR_RETRIEVAL_K` | 20 | loop2 |
+| `STT_FUNASR_RETRIEVAL_THRESHOLD` | 0.3 | loop2 |
 | `STT_FUNASR_MAX_BYTES` | 32 MiB | upload ceiling |
 | `FFMPEG_BIN` | bundled imageio-ffmpeg | |
 
@@ -113,9 +120,8 @@ The first start downloads about 2 GB of weights (cached under
 .venv/bin/python3 service.py
 ```
 
-Loads `.env` from this directory, binds `127.0.0.1:8790`. Models load once
-at startup and stay warm; a cold start (weights + warm-up decode on both
-models) takes about a minute.
+Loads `.env` from this directory and binds `127.0.0.1:8790`. The model loads
+once at startup and stays warm.
 
 ## Run as a launchd user agent
 
@@ -147,11 +153,35 @@ Stopping it (`./uninstall_service.sh`, or just not starting it) makes
 .venv/bin/python3 -m pytest tests/ -v
 ```
 
-Pure-logic coverage for hotword parsing/merging, the duration bound, and which
-pipeline branch a request takes (no model loading -- `run_nano` and
-`run_sensevoice` are monkeypatched).
+Pure-logic coverage for hotword parsing, the context string, which stages a
+request runs (the ASR model is faked) and the cleanup rules. Equivalence of
+the ported gate with the eval code is checked against the eval caches
+(`debug/stt-eval/step2/equiv.py`), not here.
 
-## Benchmark
+## Measured
+
+2026-12-09, this Mac (Apple Silicon, MPS), over HTTP through this service,
+on the loop2 acceptance sets (own TEST 199 clips, old42 42 clips; harness in
+`debug/stt-eval/step2/`):
+
+- Fidelity: with the eval's 500-term profiles as `hotwords`, `text` equals
+  the loop2 D_new output on 241/241 clips, so every loop2 number holds
+  (own TEST MER 8.41, old42 real 3.98). With a 200-term cap, 14 clips
+  differed (all through retrieval) and old42 real lost 3 points of entity
+  recall -- why both caps are 500.
+- `clean` vs `text`, disfluency-insensitive view: MER, B-MER, entity
+  recall, insertions and hallucinations equal on every split. Against the
+  verbatim reference it costs about 3 MER points, all fillers and repeats
+  the reference keeps; 4 net reference tokens lost elsewhere, all false
+  starts ("na4ge liu2 na4ge na4ge liu2cheng2").
+- Latency, warm, 240 requests: median 1.66 s, p95 5.29 s (clips median
+  6.4 s, p95 24 s; real-time factor median 0.25). First request after a
+  restart: 5.1 s for a 24 s clip. Restart to healthy: about 15 s.
+- Memory: RSS 0.5-0.7 GB idle, 1.05 GB peak, but most of the model lives in
+  MPS memory, which RSS does not show: phys_footprint 6.1 GB idle, 6.6 GB
+  peak (`footprint <pid>`).
+
+## Benchmark scripts
 
 `bench.py` replays the stt-eval corpus (clips and references are not in this
 repo) through the running service over HTTP, with and without the default
@@ -164,6 +194,5 @@ hotwords, and prints error rate per bucket plus median and p95 latency:
 `ctx_eval.py` runs a leave-one-out personalisation eval over the same corpus:
 each clip gets a lexicon and correction pairs built from the OTHER clips'
 references, and is decoded with no hotwords, the default hotwords, and the
-per-user context (the same words voice-to-text would send). Needs `jieba`
-(`uv pip install --python .venv/bin/python3 jieba`). Output goes to `--out`,
-nothing is written to the repo.
+per-user context (the same words voice-to-text would send). Output goes to
+`--out`; nothing is written to the repo.
