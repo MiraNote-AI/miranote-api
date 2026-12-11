@@ -86,6 +86,29 @@ def ledger(user_id):
     return run_sql("SELECT feature, status, cost_usd FROM ai_usage WHERE user_id = :u ORDER BY created_at", u=user_id)
 
 
+def reserve_beta(client, feature, request_id=None, headers=SECRET):
+    return client.post(
+        "/usage/reserve_beta",
+        headers=headers,
+        json={"feature": feature, "request_id": str(request_id or uuid.uuid4())},
+    )
+
+
+def add_beta_usage(feature, n=1, status="ok", ago=dt.timedelta(0)):
+    run_sql(
+        "INSERT INTO ai_usage (request_id, user_id, device_key_id, feature, model, units, environment, status, created_at) "
+        "SELECT gen_random_uuid(), NULL, 'beta', :f, '', 1, 'Production', :s, now() - CAST(:ago AS interval) FROM generate_series(1, :n)",
+        f=feature, s=status, ago=ago, n=n,
+    )
+
+
+def beta_ledger(feature):
+    return run_sql(
+        "SELECT status, cost_usd, device_key_id FROM ai_usage WHERE feature = :f AND user_id IS NULL ORDER BY created_at",
+        f=feature,
+    )
+
+
 # --- the internal routes are internal ------------------------------------------
 
 
@@ -310,7 +333,7 @@ def test_unknown_or_deleting_user_is_401(client):
 
 
 def test_unknown_feature_is_400(client):
-    assert reserve(client, new_user(), "transcribe").status_code == 400
+    assert reserve(client, new_user(), "nonexistent").status_code == 400
 
 
 def test_parallel_reserves_cannot_overshoot_the_cap(client):
@@ -321,6 +344,158 @@ def test_parallel_reserves_cannot_overshoot_the_cap(client):
         codes = list(pool.map(lambda _: reserve(client, user, "expand").status_code, range(8)))
     assert sorted(codes) == [200] + [429] * 7
     assert len(ledger(user)) == 10
+
+
+# --- reserve_beta (api #41) -----------------------------------------------------
+
+
+def test_reserve_beta_needs_the_internal_secret(client):
+    assert reserve_beta(client, "chat", headers={}).status_code == 403
+    r = reserve_beta(client, "chat", headers=dict(SECRET, **{"Cf-Connecting-IP": "203.0.113.9"}))
+    assert r.status_code == 404
+    assert beta_ledger("chat") == []
+
+
+def test_reserve_beta_writes_a_row_with_no_user_tagged_beta(client):
+    r = reserve_beta(client, "chat")
+    assert r.status_code == 200 and r.json()["plan"] == "beta"
+    rows = beta_ledger("chat")
+    assert [row.status for row in rows] == ["pending"]
+    assert rows[0].device_key_id == "beta"
+
+
+def test_reserve_beta_unknown_feature_is_400(client):
+    assert reserve_beta(client, "nonexistent").status_code == 400
+
+
+def test_beta_daily_cap_reached_is_429_with_plan_beta(client):
+    main.app.state.beta_caps["chat"] = 2
+    for _ in range(2):
+        assert reserve_beta(client, "chat").status_code == 200
+    r = reserve_beta(client, "chat")
+    assert r.status_code == 429
+    body = r.json()
+    assert body["reason"] == "quota" and body["feature"] == "chat" and body["plan"] == "beta" and body["limit"] == 2
+    tomorrow = dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=1)
+    assert body["resets_at"] == tomorrow.isoformat() + "T00:00:00+00:00"
+
+
+def test_free_describe_cap_is_429_with_a_ledger_row(client):
+    """describe, collections_round and transcribe are new caps (api #151
+    follow-up): this proves a signed-in request over one of them lands in
+    the same reserve/quota path chat already uses, not a special case."""
+    user = new_user()
+    add_usage(user, "describe", n=20)
+    r = reserve(client, user, "describe")
+    assert r.status_code == 429
+    body = r.json()
+    assert body["reason"] == "quota" and body["feature"] == "describe" and body["limit"] == 20
+    assert len(ledger(user)) == 20
+
+
+def test_beta_describe_cap_is_429_with_a_ledger_row(client):
+    """Same as above, for the shared beta token's flat daily cap."""
+    main.app.state.beta_caps["describe"] = 2
+    for _ in range(2):
+        assert reserve_beta(client, "describe").status_code == 200
+    r = reserve_beta(client, "describe")
+    assert r.status_code == 429
+    body = r.json()
+    assert body["reason"] == "quota" and body["feature"] == "describe" and body["plan"] == "beta"
+    assert len(beta_ledger("describe")) == 2
+
+
+def test_beta_cap_counts_only_todays_ok_and_pending_rows(client):
+    main.app.state.beta_caps["chat"] = 1
+    add_beta_usage("chat", n=5, ago=dt.timedelta(hours=25))  # yesterday
+    add_beta_usage("chat", status="failed")
+    assert reserve_beta(client, "chat").status_code == 200
+
+
+def test_a_pending_beta_row_stops_counting_after_ten_minutes(client):
+    main.app.state.beta_caps["chat"] = 1
+    add_beta_usage("chat", status="pending", ago=dt.timedelta(minutes=11))
+    assert reserve_beta(client, "chat").status_code == 200
+
+
+def test_a_retried_beta_request_id_runs_again_only_if_it_failed(client):
+    request_id = uuid.uuid4()
+    assert reserve_beta(client, "chat", request_id).status_code == 200
+    r = reserve_beta(client, "chat", request_id)
+    assert r.status_code == 409 and r.json()["reason"] == "duplicate_request"
+    settle(client, request_id, "failed")
+    assert reserve_beta(client, "chat", request_id).status_code == 200
+    assert [row.status for row in beta_ledger("chat")] == ["pending"]
+
+
+def test_a_beta_request_id_colliding_with_a_user_row_is_a_conflict(client):
+    user = new_user()
+    request_id = uuid.uuid4()
+    reserve(client, user, "chat", request_id)
+    assert reserve_beta(client, "chat", request_id).status_code == 409
+
+
+def test_a_user_request_id_colliding_with_a_beta_row_is_a_conflict(client):
+    request_id = uuid.uuid4()
+    reserve_beta(client, "chat", request_id)
+    assert reserve(client, new_user(), "chat", request_id).status_code == 409
+
+
+def test_parallel_reserve_betas_cannot_overshoot_the_cap(client):
+    """Nine used of a cap of ten; eight requests at once take exactly one."""
+    main.app.state.beta_caps["expand"] = 10
+    add_beta_usage("expand", n=9)
+    with ThreadPoolExecutor(8) as pool:
+        codes = list(pool.map(lambda _: reserve_beta(client, "expand").status_code, range(8)))
+    assert sorted(codes) == [200] + [429] * 7
+    assert len(beta_ledger("expand")) == 10
+
+
+def test_parallel_retries_of_one_failed_beta_request_run_once(client):
+    """A failed request retried with its own id runs again, once: eight
+    retries of it at once take one 200 and seven duplicate_request, as a
+    signed-in user's do (whose row lock comes before the duplicate check).
+    More than one 200 would be several model calls on one ledger row."""
+    request_id = uuid.uuid4()
+    assert reserve_beta(client, "expand", request_id).status_code == 200
+    assert settle(client, request_id, "failed").status_code == 200
+    with ThreadPoolExecutor(8) as pool:
+        answers = list(pool.map(lambda _: reserve_beta(client, "expand", request_id), range(8)))
+    assert sorted(a.status_code for a in answers) == [200] + [409] * 7
+    assert {a.json()["reason"] for a in answers if a.status_code == 409} == {"duplicate_request"}
+    assert [row[0] for row in beta_ledger("expand")] == ["pending"]
+
+
+def test_settle_records_cost_for_a_beta_row(client):
+    request_id = uuid.uuid4()
+    reserve_beta(client, "image_generate", request_id)
+    assert settle(client, request_id, "ok", cost="0.04").json() == {"status": "ok"}
+    row = beta_ledger("image_generate")[0]
+    assert row.status == "ok" and str(row.cost_usd) == "0.040000"
+
+
+def test_ai_gate_meters_the_beta_token_against_the_real_ledger(client, ai_client, monkeypatch):
+    monkeypatch.setenv("BETA_TOKENS", "beta-token")
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # off by default
+    main.app.state.beta_caps["expand"] = 2
+    headers = {"Authorization": "Bearer beta-token"}
+    for _ in range(2):
+        assert ai_client.post("/expand", headers=headers).status_code == 200
+    r = ai_client.post("/expand", headers=headers)
+    assert r.status_code == 429
+    assert r.json()["reason"] == "quota" and r.json()["plan"] == "beta" and r.json()["feature"] == "expand"
+    assert [row.status for row in beta_ledger("expand")] == ["ok", "ok"]
+
+
+def test_ai_gate_with_beta_metering_off_leaves_the_real_ledger_alone(client, ai_client, monkeypatch):
+    """METER_BETA_TOKENS unset (the default): beta calls past the cap are
+    all served, and no beta row is written."""
+    monkeypatch.setenv("BETA_TOKENS", "beta-token")
+    monkeypatch.delenv("METER_BETA_TOKENS", raising=False)
+    main.app.state.beta_caps["expand"] = 1
+    for _ in range(3):
+        assert ai_client.post("/expand", headers={"Authorization": "Bearer beta-token"}).status_code == 200
+    assert beta_ledger("expand") == []
 
 
 # --- entitlement ---------------------------------------------------------------

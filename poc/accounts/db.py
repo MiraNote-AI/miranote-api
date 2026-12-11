@@ -2,7 +2,9 @@
 
 Written for a transaction-mode pooler (Neon's pooled URL, PgBouncer) from
 day one (design 8.1): no statement caches, unique prepared-statement names,
-no session-level SET, no LISTEN/NOTIFY, no advisory locks.
+no session-level SET, no LISTEN/NOTIFY, no session-level advisory locks.
+pg_advisory_xact_lock is fine: it releases at commit/rollback, within the
+one transaction a pooled connection is pinned for (usage.reserve_beta).
 """
 
 from __future__ import annotations

@@ -1,19 +1,21 @@
 """A stand-in accounts service for the AI services' tests (not used at run
 time). It signs access tokens with a throwaway key, serves the JWKS and
-answers /usage/user, /usage/reserve and /usage/settle like the real one,
-keeping the users and the ledger in memory. The real service's side of
-the same contract is tested against Postgres in
+answers /usage/user, /usage/reserve, /usage/reserve_beta and /usage/settle
+like the real one, keeping the users and the ledger in memory. The real
+service's side of the same contract is tested against Postgres in
 poc/accounts/tests/test_usage.py, including through ai_auth itself.
 
-    fake = FakeAccounts(caps={"expand": 1})
+    fake = FakeAccounts(caps={"expand": 1}, beta_caps={"expand": 1})
     fake.install(monkeypatch)          # ai_auth talks to the fake
     headers = fake.headers()           # Authorization + X-Request-ID
+    fake.calls                         # every path ai_auth asked for
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import json
+import time
 import uuid
 from typing import Dict, List, Optional
 
@@ -29,16 +31,23 @@ RESETS_AT = "2026-12-01T00:00:00+00:00"
 
 
 class FakeAccounts:
-    def __init__(self, caps: Optional[Dict[str, int]] = None):
+    def __init__(self, caps: Optional[Dict[str, int]] = None, beta_caps: Optional[Dict[str, int]] = None):
         self.key = ec.generate_private_key(ec.SECP256R1())
         self.kid = "fake-kid"
         self.user_id = uuid.uuid4()
         # The live accounts; discard one to delete it.
         self.users = {self.user_id}
         self.caps = caps or {}
+        self.beta_caps = beta_caps or {}
         self.reachable = True
-        self.rows: Dict[str, dict] = {}  # request_id -> {feature, status}
+        self.rows: Dict[str, dict] = {}  # request_id -> {feature, status, beta}
         self.settles: List[dict] = []
+        # A test's knob on /usage/settle only, to prove settle no longer
+        # sits on the response path (api #123, #112 follow-up).
+        self.settle_delay: float = 0.0
+        # Every request ai_auth sent here, by path, in order -- answered or
+        # not (reachable False still logs the attempt).
+        self.calls: List[str] = []
 
     # -- what the app holds -------------------------------------------------
 
@@ -61,8 +70,26 @@ class FakeAccounts:
     def charged(self, feature: str) -> int:
         return sum(1 for r in self.rows.values() if r["feature"] == feature and r["status"] != "failed")
 
+    def beta_charged(self, feature: str) -> int:
+        return sum(
+            1 for r in self.rows.values() if r["feature"] == feature and r["beta"] and r["status"] != "failed"
+        )
+
     def statuses(self, feature: str) -> List[str]:
         return [r["status"] for r in self.rows.values() if r["feature"] == feature]
+
+    def wait_for_settle(self, feature: str, timeout: float = 2.0) -> None:
+        """Settles land after the response now (ai_auth, api #123): polls
+        until nothing for `feature` is still `pending`, for a test that
+        wants to read the ledger right after a request. A settle designed
+        to never land (accounts unreachable) must not be waited for with
+        this -- it would just time out."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if "pending" not in self.statuses(feature):
+                return
+            time.sleep(0.01)
+        raise AssertionError("settle for {} did not land within {}s".format(feature, timeout))
 
     # -- the service --------------------------------------------------------
 
@@ -72,6 +99,7 @@ class FakeAccounts:
         monkeypatch.setattr(ai_auth, "JWKS", ai_auth._Jwks())
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append(request.url.path)
         if not self.reachable:
             raise httpx.ConnectError("accounts down", request=request)
         if request.url.path == "/.well-known/jwks.json":
@@ -82,6 +110,8 @@ class FakeAccounts:
         body = json.loads(request.content)
         if request.url.path == "/usage/reserve":
             return self._reserve(body)
+        if request.url.path == "/usage/reserve_beta":
+            return self._reserve_beta(body)
         if request.url.path == "/usage/user":
             if uuid.UUID(body["user_id"]) not in self.users:
                 return httpx.Response(401, json={"reason": "unknown_user"})
@@ -102,10 +132,25 @@ class FakeAccounts:
                 429,
                 json={"reason": "quota", "feature": feature, "plan": "free", "limit": cap, "resets_at": RESETS_AT},
             )
-        self.rows[body["request_id"]] = {"feature": feature, "status": "pending"}
+        self.rows[body["request_id"]] = {"feature": feature, "status": "pending", "beta": False}
         return httpx.Response(200, json={"request_id": body["request_id"]})
 
+    def _reserve_beta(self, body: dict) -> httpx.Response:
+        feature = body["feature"]
+        if body["request_id"] in self.rows and self.rows[body["request_id"]]["status"] != "failed":
+            return httpx.Response(409, json={"reason": "duplicate_request"})
+        cap = self.beta_caps.get(feature)
+        if cap is not None and self.beta_charged(feature) >= cap:
+            return httpx.Response(
+                429,
+                json={"reason": "quota", "feature": feature, "plan": "beta", "limit": cap, "resets_at": RESETS_AT},
+            )
+        self.rows[body["request_id"]] = {"feature": feature, "status": "pending", "beta": True}
+        return httpx.Response(200, json={"request_id": body["request_id"], "plan": "beta"})
+
     def _settle(self, body: dict) -> httpx.Response:
+        if self.settle_delay:
+            time.sleep(self.settle_delay)
         self.settles.append(body)
         row = self.rows.get(body["request_id"])
         if row is None:

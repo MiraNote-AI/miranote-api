@@ -43,6 +43,7 @@ def svc(monkeypatch):
     monkeypatch.setattr(main, "run_turn", turn)
     accounts = FakeAccounts(caps={"chat": 1})
     accounts.install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
     return TestClient(main.app), turn, accounts
 
 
@@ -54,6 +55,7 @@ def test_a_valid_user_token_is_served_and_charged(svc):
     http, turn, accounts = svc
     r = chat(http, accounts.headers())
     assert r.status_code == 200 and r.json()["reply"] == "Hi there."
+    accounts.wait_for_settle("chat")
     assert accounts.statuses("chat") == ["ok"]
 
 
@@ -77,6 +79,7 @@ def test_a_failed_provider_call_is_not_charged(svc):
     http, turn, accounts = svc
     turn.fail = True
     assert chat(http, accounts.headers()).status_code == 502
+    accounts.wait_for_settle("chat")
     assert accounts.statuses("chat") == ["failed"]
     turn.fail = False
     assert chat(http, accounts.headers()).status_code == 200
@@ -90,10 +93,12 @@ def test_accounts_down_is_503(svc):
     assert turn.calls == 0
 
 
-def test_the_beta_token_still_works_by_default_unmetered(svc):
+def test_the_beta_token_still_works_and_is_metered(svc):
+    """/chat is metered (api #41): the beta token reserves against the
+    accounts service too, landing in the same ledger."""
     http, turn, accounts = svc
     assert chat(http, BETA).status_code == 200
-    assert accounts.rows == {}
+    assert accounts.beta_charged("chat") == 1
 
 
 def test_beta_flag_off_rejects_the_beta_token(svc, monkeypatch):

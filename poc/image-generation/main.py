@@ -833,6 +833,15 @@ ai_auth.install(
             model=config.BORDER_MODEL,
             applies=lambda request: request.query_params.get("mode") == "ai_outline",
         ),
+        "/describe": ai_auth.Metered("describe", model=config.DESCRIBE_MODEL),
+        # Only the prompted modes call a model (Gemini bbox + DINO/SAM); the
+        # no-prompt branch is Vision/rembg matting alone, local work with no
+        # per-call cost (api #151 follow-up).
+        "/cutout": ai_auth.Metered(
+            "describe",
+            model=config.BBOX_DETECTOR_MODEL,
+            applies=lambda request: bool(request.query_params.get("prompt")),
+        ),
     },
 )
 

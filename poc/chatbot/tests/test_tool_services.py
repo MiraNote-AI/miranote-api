@@ -25,7 +25,7 @@ from fastapi.testclient import TestClient
 os.environ.setdefault("BETA_TOKENS", "test-token")
 
 import ai_auth  # noqa: E402
-from fake_accounts import FakeAccounts  # noqa: E402
+from fake_accounts import INTERNAL_SECRET, FakeAccounts  # noqa: E402
 from poc.chatbot import main, retrieval_client, text_client  # noqa: E402
 from poc.chatbot.image_client import ImageClient  # noqa: E402
 from poc.chatbot.retrieval_client import RetrievalClient  # noqa: E402
@@ -71,14 +71,21 @@ class ScriptedModel:
 
 def _text_service(reached):
     """The text routes the chat calls, behind the gate with the metered map
-    poc/text-clean-expand/main.py installs (/expand and /polish meter
-    `expand`; /clean is not metered)."""
+    poc/text-clean-expand/main.py installs (/clean, /expand and /polish all
+    meter `expand`; api #151 follow-up). The chatbot's text_client attaches
+    X-Internal-Secret to every call, so the gate never charges these calls
+    separately from the turn's own `chat` unit (api #153 fix)."""
     app = FastAPI()
-    ai_auth.install(app, metered={"/expand": ai_auth.Metered("expand"), "/polish": ai_auth.Metered("expand")})
+    ai_auth.install(app, metered={
+        "/clean": ai_auth.Metered("expand"),
+        "/expand": ai_auth.Metered("expand"),
+        "/polish": ai_auth.Metered("expand"),
+    })
 
     def route(path, field):
         async def handler(request: Request):
-            reached.append({"path": path, **{k: request.headers.get(k) for k in ("Authorization", "X-Request-ID")}})
+            reached.append({"path": path, **{
+                k: request.headers.get(k) for k in ("Authorization", "X-Request-ID", "X-Internal-Secret")}})
             text = (await request.json())["text"]
             return {"original": text, field: text + " (done)"}
         app.post(path)(handler)
@@ -91,13 +98,14 @@ def _text_service(reached):
 
 def _image_service(reached):
     """The route canvas mode's look_at_page calls, behind the gate with the
-    metered map poc/image-generation/main.py installs (/generate, /stylize
-    and /border's ai_outline mode meter; /describe is not metered)."""
+    metered map poc/image-generation/main.py installs (/generate, /stylize,
+    /border's ai_outline mode and /describe all meter; api #151 follow-up)."""
     app = FastAPI()
     ai_auth.install(app, metered={
         "/generate": ai_auth.Metered("image_generate"),
         "/stylize": ai_auth.Metered("image_edit"),
         "/border": ai_auth.Metered("image_edit", applies=lambda r: r.query_params.get("mode") == "ai_outline"),
+        "/describe": ai_auth.Metered("describe"),
     })
 
     @app.post("/describe")
@@ -117,6 +125,7 @@ def svc(monkeypatch):
     monkeypatch.delenv("ACCEPT_BETA_TOKENS", raising=False)
     accounts = FakeAccounts()
     accounts.install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
     reached = []
     services = {TEXT_URL: TestClient(_text_service(reached)), IMAGE_URL: TestClient(_image_service(reached))}
@@ -168,29 +177,36 @@ def test_two_tool_calls_in_one_turn_carry_different_request_ids(svc):
     assert headers["X-Request-ID"] not in ids
 
 
-def test_a_writers_expand_and_polish_are_each_metered_as_expand(svc):
+def test_a_writers_tool_calls_do_not_draw_from_the_expand_bucket(svc):
+    """The turn is already metered as chat; a forwarded tool call must not
+    also charge the text service's own expand bucket (api #153 fix)."""
     chat, reached, accounts = svc
     headers = accounts.headers()
     chat([
-        _calls(_call("c1", "expand_text", {"text": "a note"})),
-        _calls(_call("c2", "polish_text", {"text": "a note"})),
+        _calls(_call("c1", "clean_text", {"text": "mesy note"})),
+        _calls(_call("c2", "expand_text", {"text": "a note"})),
+        _calls(_call("c3", "polish_text", {"text": "a note"})),
         _says("Done."),
     ], headers, notes=[])
-    assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok"}
-    assert accounts.statuses("expand") == ["ok", "ok"]
-    assert {accounts.rows[r["X-Request-ID"]]["feature"] for r in reached} == {"expand"}
+    assert [r["path"] for r in reached] == ["/clean", "/expand", "/polish"]
+    accounts.wait_for_settle("chat")
+    assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok", "beta": False}
+    assert accounts.statuses("expand") == []
 
 
-def test_a_writer_over_the_expand_cap_gets_the_quota_as_a_tool_error(svc):
+def test_a_writer_over_the_expand_cap_can_still_use_a_text_tool(svc):
+    """Tool calls do not draw from expand (api #153 fix), so a writer
+    already out of that cap must not be blocked from a chat tool call."""
     chat, reached, accounts = svc
     accounts.caps = {"expand": 0}
     headers = accounts.headers()
-    body = chat([_calls(_call("c1", "expand_text", {"text": "a note"})), _says("I could not finish it.")], headers, notes=[])
-    assert reached == []
-    error = json.loads(body["tool_trace"][0]["result_preview"])["error"]
-    assert error.startswith("text service returned 429") and '"quota"' in error
+    body = chat([_calls(_call("c1", "expand_text", {"text": "a note"})), _says("Expanded.")], headers, notes=[])
+    assert [r["path"] for r in reached] == ["/expand"]
+    assert json.loads(body["tool_trace"][0]["result_preview"]) == {"original": "a note", "expanded": "a note (done)"}
     # The chat turn still answered, so its own unit is charged.
+    accounts.wait_for_settle("chat")
     assert accounts.statuses("chat") == ["ok"]
+    assert accounts.statuses("expand") == []
 
 
 def _look_then_edit():
@@ -211,14 +227,91 @@ def test_look_at_page_reaches_describe_with_the_callers_header(svc):
     assert [(r["path"], r["Authorization"]) for r in reached] == [("/describe", BETA["Authorization"])]
 
 
-def test_a_signed_in_writers_look_reaches_describe_unmetered(svc):
+def test_a_signed_in_writers_look_reaches_describe_and_is_metered(svc):
     chat, reached, accounts = svc
     headers = accounts.headers()
     chat(_look_then_edit(), headers, page=PAGE)
     assert [r["Authorization"] for r in reached] == [headers["Authorization"]]
-    assert uuid.UUID(reached[0]["X-Request-ID"]) != uuid.UUID(headers["X-Request-ID"])
-    # /describe is not metered: the turn's own chat unit is the only row.
-    assert accounts.rows == {headers["X-Request-ID"]: {"feature": "chat", "status": "ok"}}
+    describe_request_id = reached[0]["X-Request-ID"]
+    assert uuid.UUID(describe_request_id) != uuid.UUID(headers["X-Request-ID"])
+    # /describe is metered as "describe" (api #151 follow-up): the turn's own
+    # chat unit and the look's describe unit are each their own row.
+    accounts.wait_for_settle("chat")
+    accounts.wait_for_settle("describe")
+    assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok", "beta": False}
+    assert accounts.rows[describe_request_id] == {"feature": "describe", "status": "ok", "beta": False}
+
+
+# -- METER_BETA_TOKENS off, the default (api #41) ---------------------------
+
+
+class _NoModel:
+    def __getattr__(self, name):
+        raise AssertionError("the model client was touched: " + name)
+
+
+def _beta_metering_off(monkeypatch, accounts, live_host):
+    """live_host: as on the live beta host today -- ACCOUNTS_INTERNAL_SECRET
+    empty and nothing answering on ACCOUNTS_URL."""
+    monkeypatch.delenv("METER_BETA_TOKENS", raising=False)
+    if live_host:
+        monkeypatch.delenv("ACCOUNTS_INTERNAL_SECRET")
+        accounts.reachable = False
+
+
+def _text_tools():
+    return [
+        _calls(_call("c1", "expand_text", {"text": "a note"})),
+        _calls(_call("c2", "polish_text", {"text": "a note"})),
+        _says("Done."),
+    ]
+
+
+@pytest.mark.parametrize("live_host", [False, True], ids=["accounts-up", "no-secret-accounts-down"])
+def test_beta_metering_off_a_turn_and_its_tool_calls_never_reach_accounts(svc, monkeypatch, live_host):
+    """The turn, and the text tools it forwards to the text service's
+    metered /expand and /polish, all served with no accounts call. With no
+    secret the tool calls carry no X-Internal-Secret, and the text service
+    serves them all the same."""
+    chat, reached, accounts = svc
+    _beta_metering_off(monkeypatch, accounts, live_host)
+    body = chat(_text_tools(), BETA, notes=[])
+    assert [(r["path"], r["Authorization"]) for r in reached] == [
+        ("/expand", BETA["Authorization"]), ("/polish", BETA["Authorization"])]
+    assert [r["X-Internal-Secret"] for r in reached] == [None if live_host else INTERNAL_SECRET] * 2
+    assert json.loads(body["tool_trace"][0]["result_preview"]) == {"original": "a note", "expanded": "a note (done)"}
+    assert json.loads(body["tool_trace"][1]["result_preview"]) == {"original": "a note", "polished": "a note (done)"}
+    assert accounts.calls == [] and accounts.rows == {}
+
+
+@pytest.mark.parametrize("live_host", [False, True], ids=["accounts-up", "no-secret-accounts-down"])
+def test_beta_metering_off_a_canvas_look_never_reaches_accounts(svc, monkeypatch, live_host):
+    chat, reached, accounts = svc
+    _beta_metering_off(monkeypatch, accounts, live_host)
+    chat(_look_then_edit(), BETA, page=PAGE)
+    assert [r["path"] for r in reached] == ["/describe"]
+    assert accounts.calls == []
+
+
+def test_beta_metering_off_an_unknown_session_is_404_without_accounts(svc, monkeypatch):
+    """The deploy smoke's /chat: 404 before any model call, no reserve."""
+    _, _, accounts = svc
+    _beta_metering_off(monkeypatch, accounts, live_host=True)
+    monkeypatch.setattr(main, "client", _NoModel())
+    r = TestClient(main.app).post("/chat", json={"session_id": "0" * 32, "message": "smoke"}, headers=BETA)
+    assert r.status_code == 404 and r.json() == {"detail": "unknown session_id"}
+    assert accounts.calls == []
+
+
+def test_beta_metering_on_a_beta_turn_is_metered_once(svc, monkeypatch):
+    """The other side of the switch: the turn reserves chat through
+    reserve_beta, and its tool calls, which carry X-Internal-Secret, do not
+    draw from expand (api #153 fix), as for a signed-in writer."""
+    chat, reached, accounts = svc
+    assert chat(_text_tools(), BETA, notes=[])
+    assert [r["X-Internal-Secret"] for r in reached] == [INTERNAL_SECRET] * 2
+    assert accounts.beta_charged("chat") == 1 and accounts.beta_charged("expand") == 0
+    assert accounts.calls == ["/usage/reserve_beta", "/usage/settle"]
 
 
 @pytest.fixture
@@ -230,6 +323,10 @@ def startup(monkeypatch):
     beta_auth._limiter._hits.clear()
     monkeypatch.setenv("BETA_TOKENS", "test-token")
     monkeypatch.delenv("ACCEPT_BETA_TOKENS", raising=False)
+    # /chat is metered (chat); the beta token now reserves against the
+    # accounts service too (api #41).
+    FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
     # Put the tool sets back after the test: the startup check replaces them.
     monkeypatch.setattr(main, "TOOL_SETS", getattr(main, "TOOL_SETS", None), raising=False)
     checked = []

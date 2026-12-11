@@ -135,7 +135,8 @@ class AiUsage(Base):
     __table_args__ = (
         CheckConstraint(
             "feature IN ('chat', 'expand', 'image_generate', 'image_edit', "
-            "'photo_push', 'mood', 'free_image_grant')",
+            "'photo_push', 'mood', 'free_image_grant', 'describe', "
+            "'collections_round', 'transcribe')",
             name="ck_ai_usage_feature",
         ),
         CheckConstraint("status IN ('pending', 'ok', 'failed')", name="ck_ai_usage_status"),

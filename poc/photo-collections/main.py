@@ -65,8 +65,15 @@ app = FastAPI(title="MiraNote Photo Collections", version="0.1.0", lifespan=life
 # middleware is the outermost, and CORS must stay outside the gate to answer a
 # browser preflight, which carries no Authorization header.
 # Compose answers 202 and calls the model in a job, which settles its own
-# ticket (compose_route).
-ai_auth.install(app, metered={"/collections/compose": ai_auth.Metered("photo_push", model=config.LLM_MODEL)})
+# ticket (compose_route). The rounds share one "collections_round" bucket:
+# each is a single LLM_MODEL call (llm.model_for maps round1/round2/shorten
+# to the same model), so one cap covers all three (api #151 follow-up).
+ai_auth.install(app, metered={
+    "/collections/compose": ai_auth.Metered("photo_push", model=config.LLM_MODEL),
+    "/collections/rounds/1": ai_auth.Metered("collections_round", model=config.LLM_MODEL),
+    "/collections/rounds/2": ai_auth.Metered("collections_round", model=config.LLM_MODEL),
+    "/collections/rounds/shorten": ai_auth.Metered("collections_round", model=config.LLM_MODEL),
+})
 
 _CORS_ORIGINS = [
     o.strip() for o in os.getenv("CORS_ALLOW_ORIGIN", "*").split(",") if o.strip()

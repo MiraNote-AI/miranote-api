@@ -14,6 +14,7 @@ import unittest
 from unittest import mock
 
 import httpx
+import pytest
 from fastapi import HTTPException
 
 import config
@@ -25,6 +26,16 @@ from tests.test_fallback import RATE_LIMITED
 # tests are about quota handling, so they authenticate and leave the gate's
 # own behaviour to tests/test_beta_auth.py and tests/test_beta_gate.py.
 os.environ["BETA_TOKENS"] = "test-token"
+
+
+@pytest.fixture(autouse=True)
+def _beta_accounts(monkeypatch):
+    """/generate is metered (image_generate); the beta token now reserves
+    against the accounts service too (api #41)."""
+    from fake_accounts import FakeAccounts
+
+    FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
 
 class QuotaExhaustionTests(unittest.TestCase):

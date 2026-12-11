@@ -99,6 +99,7 @@ def test_a_rejected_repeat_compose_is_not_charged(client, fake_model, accounts):
 def test_a_bad_request_is_not_charged(client, accounts):
     r = client.post("/collections/compose", data={"meta": "{}"}, headers=accounts.headers())
     assert r.status_code == 400
+    accounts.wait_for_settle("photo_push")
     assert accounts.statuses("photo_push") == ["failed"]
 
 

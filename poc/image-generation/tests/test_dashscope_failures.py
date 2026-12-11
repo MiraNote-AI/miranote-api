@@ -24,6 +24,7 @@ import unittest
 from unittest import mock
 
 import httpx
+import pytest
 from fastapi import HTTPException
 
 import config
@@ -31,6 +32,16 @@ import main
 from generate.http_client import ProviderError
 
 os.environ["BETA_TOKENS"] = "test-token"
+
+
+@pytest.fixture(autouse=True)
+def _beta_accounts(monkeypatch):
+    """/generate is metered (image_generate); the beta token now reserves
+    against the accounts service too (api #41)."""
+    from fake_accounts import FakeAccounts
+
+    FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
 # Shaped like the real thing: http_client raises with the method, the tail of
 # the URL, the status and the body, so a marker is a substring of a longer line

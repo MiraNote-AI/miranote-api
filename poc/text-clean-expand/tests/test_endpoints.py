@@ -440,6 +440,7 @@ def test_expand_failed_grounded_rewrite_is_a_502_not_charged(client, monkeypatch
     r = http.post("/expand", json={"text": "called mom today"}, headers=accounts.headers())
 
     assert r.status_code == 502
+    accounts.wait_for_settle("expand")
     assert accounts.statuses("expand") == ["failed"]
     assert len(fake_llm.chat.completions.calls) == 3
 
@@ -949,6 +950,7 @@ def test_expand_with_no_usable_addition_is_a_502_not_charged(client, monkeypatch
 
     assert r.status_code == 502
     assert r.json() == {"detail": "LLM reply added nothing to the note"}
+    accounts.wait_for_settle("expand")
     assert accounts.statuses("expand") == ["failed"]
     assert len(fake_llm.chat.completions.calls) == 1
     assert "Expand: the model gave no addition" in capsys.readouterr().out
@@ -1107,6 +1109,7 @@ def _expand_502(client, monkeypatch, note, reply):
     r = TestClient(test_client.app).post("/expand", json={"text": note}, headers=accounts.headers())
     assert r.status_code == 502, r.text
     assert r.json() == {"detail": "LLM reply added nothing to the note"}
+    accounts.wait_for_settle("expand")
     assert accounts.statuses("expand") == ["failed"]
     assert len(fake_llm.chat.completions.calls) == 1
 
