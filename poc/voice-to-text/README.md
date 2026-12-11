@@ -128,9 +128,11 @@ is therefore preloaded in this mode too, and the response says what happened:
 `engine` is `whisper` and `fallback_from` is `"funasr"` on a fallback, while
 `fallback_from` is `null` otherwise. `GET /health` reports `funasr:
 ok|unreachable|unconfigured`, probed once at startup. The service refuses to
-start with `funasr` selected and no URL or token. Self-hosted calls are not
-cost-capped; the existing access-token gate in front of `/transcribe` is
-unchanged.
+start with `funasr` selected and no URL or token. With `correct` on, a call
+reserves a "transcribe" unit as Whisper does (api #153), because a fallback
+may run the paid correction pass; when the self-hosted service answered, the
+unit is handed back uncharged. With `correct=false` it is unmetered. A
+beta-token call reserves only while `METER_BETA_TOKENS` is on.
 
 ## Per-user context (`context` field)
 

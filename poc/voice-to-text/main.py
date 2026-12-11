@@ -11,7 +11,7 @@ from threading import Lock
 from typing import Any, Dict, Literal, Optional, Tuple
 
 import whisper
-from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException
+from fastapi import BackgroundTasks, FastAPI, UploadFile, File, Form, Query, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
@@ -312,6 +312,10 @@ app = FastAPI(title="MiraNote Voice-to-Text", version="0.1.0", lifespan=lifespan
 # correct=false call stays uncapped as in design 2. TRANSCRIBE_ENGINE is a
 # restart-time choice, so `applies` reads the module constant for it, but
 # `correct` is per-request, so `applies` reads that off the request.
+# The self-hosted funasr engine reserves like Whisper: any call can fall back
+# to Whisper and its paid `correct` pass, which is known only once the handler
+# ran, so the handler hands the unit back when the service answered. A beta
+# call reserves only while METER_BETA_TOKENS is on; off, it has no ticket.
 ai_auth.install(app, metered={
     "/transcribe": ai_auth.Metered(
         "transcribe", model=YANYI_MODE,
@@ -402,6 +406,8 @@ async def _transcribe_with_yanyi(tmp_path: str, filename: Optional[str]) -> Dict
 
 @app.post("/transcribe")
 async def transcribe(
+    request: Request,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(..., description="Audio file (mp3, wav, flac, m4a, ogg, webm)"),
     correct: bool = Query(True, description="Apply AI correction after Whisper transcription"),
     lang: Literal["zh", "en", "auto"] = Query(
@@ -496,6 +502,16 @@ async def transcribe(
                       f"to Whisper: {type(error).__name__}: {str(error)[:200]}")
                 fallback_from = "funasr"
                 engine = "whisper"
+            else:
+                # Answered without a paid call: hand back the unit the gate
+                # reserved in case this fell back to Whisper's paid `correct`
+                # pass. Settled after the response, like the gate's own. None
+                # when nothing was reserved (correct=false, or a beta call
+                # while METER_BETA_TOKENS is off). Outside the try, so a fault
+                # here is never mistaken for the service failing.
+                ticket = ai_auth.take_ticket(request)
+                if ticket is not None:
+                    background_tasks.add_task(ticket.settle, False)
 
         if engine == "yanyi":
             payload = await _transcribe_with_yanyi(tmp_path, file.filename)
