@@ -88,3 +88,18 @@ def test_whisper_without_correct_is_unmetered(svc):
     http, accounts = svc
     assert transcribe(http, accounts.headers(), correct="false").status_code == 200
     assert accounts.rows == {}
+
+
+@pytest.mark.parametrize("spelling", ["0", "off", "f", "false", "n", "no", "F", "N", "No", "OFF"])
+def test_every_spelling_that_turns_correct_off_is_unmetered(svc, monkeypatch, spelling):
+    """FastAPI reads each of these as correct=False, so no corrector call
+    runs; the gate must not charge "transcribe" for them either."""
+    http, accounts = svc
+    import voice_to_text_main as main_mod
+
+    async def no_corrector(raw_text):
+        raise AssertionError("the corrector ran for correct={!r}".format(spelling))
+
+    monkeypatch.setattr(main_mod, "correct_with_ai", no_corrector)
+    assert transcribe(http, accounts.headers(), correct=spelling).status_code == 200
+    assert accounts.rows == {}

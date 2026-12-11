@@ -279,8 +279,10 @@ app = FastAPI(title="MiraNote Voice-to-Text", version="0.1.0", lifespan=lifespan
 ai_auth.install(app, metered={
     "/transcribe": ai_auth.Metered(
         "transcribe", model=YANYI_MODE,
+        # The spellings FastAPI parses as correct=False (pydantic's bool),
+        # so the gate never charges a call that runs no corrector.
         applies=lambda request: TRANSCRIBE_ENGINE == "yanyi" or (
-            request.query_params.get("correct", "true").strip().lower() not in ("0", "false", "no", "off")
+            request.query_params.get("correct", "true").strip().lower() not in ("0", "off", "f", "false", "n", "no")
         ),
     ),
 })
