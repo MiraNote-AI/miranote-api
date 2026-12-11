@@ -59,6 +59,7 @@ def yanyi_app(stub_whisper, stub_emotion, monkeypatch):
     monkeypatch.setattr(main, "analyze_emotion", stub_emotion, raising=False)
     accounts = FakeAccounts()
     accounts.install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
     from fastapi.testclient import TestClient
     client = TestClient(main.app, headers={"Authorization": "Bearer test-token"})

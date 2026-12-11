@@ -472,8 +472,11 @@ to the repo checkout):
    both of these hold; until then a metered beta call would answer 503
    (accounts unreachable or no secret), or a tester at a cap would see the
    Plus paywall:
-   - The accounts service is live: database migrated to head
-     (`alembic upgrade head`), `curl -s 127.0.0.1:8007/health` answers
+   - The accounts service is live: database migrated to head, 0004
+     included (`alembic upgrade head`; before 0004, a reserve for
+     `describe`, `collections_round` or `transcribe` fails the
+     `ck_ai_usage_feature` check and the call answers 503),
+     `curl -s 127.0.0.1:8007/health` answers
      `{"status": "ok", "db": "ok"}`, and the repo root `.env` holds the same
      `ACCOUNTS_INTERNAL_SECRET` as `poc/accounts/.env`, so no AI service
      logs `ACCOUNTS_INTERNAL_SECRET is empty` at start.

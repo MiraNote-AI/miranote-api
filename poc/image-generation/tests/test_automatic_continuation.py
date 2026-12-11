@@ -49,6 +49,7 @@ def _beta_accounts(monkeypatch):
     from fake_accounts import FakeAccounts
 
     FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
 # The stub has to be the transport the SDK itself uses: httpx2 from
 # google-genai 3.0, httpx before. Not "whichever imports": other packages pull

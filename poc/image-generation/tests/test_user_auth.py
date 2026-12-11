@@ -50,6 +50,7 @@ def svc(monkeypatch):
     monkeypatch.setattr(main.border, "ai_outline_border", lambda *args: b"png")
     accounts = FakeAccounts(caps={"image_generate": 1, "image_edit": 1})
     accounts.install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
     return TestClient(main.app), generate, accounts
 
 

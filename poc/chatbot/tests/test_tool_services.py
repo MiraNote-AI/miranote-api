@@ -25,7 +25,7 @@ from fastapi.testclient import TestClient
 os.environ.setdefault("BETA_TOKENS", "test-token")
 
 import ai_auth  # noqa: E402
-from fake_accounts import FakeAccounts  # noqa: E402
+from fake_accounts import INTERNAL_SECRET, FakeAccounts  # noqa: E402
 from poc.chatbot import main, retrieval_client, text_client  # noqa: E402
 from poc.chatbot.image_client import ImageClient  # noqa: E402
 from poc.chatbot.retrieval_client import RetrievalClient  # noqa: E402
@@ -84,7 +84,8 @@ def _text_service(reached):
 
     def route(path, field):
         async def handler(request: Request):
-            reached.append({"path": path, **{k: request.headers.get(k) for k in ("Authorization", "X-Request-ID")}})
+            reached.append({"path": path, **{
+                k: request.headers.get(k) for k in ("Authorization", "X-Request-ID", "X-Internal-Secret")}})
             text = (await request.json())["text"]
             return {"original": text, field: text + " (done)"}
         app.post(path)(handler)
@@ -265,12 +266,15 @@ def _text_tools():
 @pytest.mark.parametrize("live_host", [False, True], ids=["accounts-up", "no-secret-accounts-down"])
 def test_beta_metering_off_a_turn_and_its_tool_calls_never_reach_accounts(svc, monkeypatch, live_host):
     """The turn, and the text tools it forwards to the text service's
-    metered /expand and /polish, all served with no accounts call."""
+    metered /expand and /polish, all served with no accounts call. With no
+    secret the tool calls carry no X-Internal-Secret, and the text service
+    serves them all the same."""
     chat, reached, accounts = svc
     _beta_metering_off(monkeypatch, accounts, live_host)
     body = chat(_text_tools(), BETA, notes=[])
     assert [(r["path"], r["Authorization"]) for r in reached] == [
         ("/expand", BETA["Authorization"]), ("/polish", BETA["Authorization"])]
+    assert [r["X-Internal-Secret"] for r in reached] == [None if live_host else INTERNAL_SECRET] * 2
     assert json.loads(body["tool_trace"][0]["result_preview"]) == {"original": "a note", "expanded": "a note (done)"}
     assert json.loads(body["tool_trace"][1]["result_preview"]) == {"original": "a note", "polished": "a note (done)"}
     assert accounts.calls == [] and accounts.rows == {}
@@ -295,12 +299,15 @@ def test_beta_metering_off_an_unknown_session_is_404_without_accounts(svc, monke
     assert accounts.calls == []
 
 
-def test_beta_metering_on_a_beta_turn_is_metered_and_its_tool_calls_too(svc, monkeypatch):
-    """The other side of the switch, as #41 has it: the turn reserves chat
-    and each text tool call reserves expand, all through reserve_beta."""
+def test_beta_metering_on_a_beta_turn_is_metered_once(svc, monkeypatch):
+    """The other side of the switch: the turn reserves chat through
+    reserve_beta, and its tool calls, which carry X-Internal-Secret, do not
+    draw from expand (api #153 fix), as for a signed-in writer."""
     chat, reached, accounts = svc
     assert chat(_text_tools(), BETA, notes=[])
-    assert accounts.beta_charged("chat") == 1 and accounts.beta_charged("expand") == 2
+    assert [r["X-Internal-Secret"] for r in reached] == [INTERNAL_SECRET] * 2
+    assert accounts.beta_charged("chat") == 1 and accounts.beta_charged("expand") == 0
+    assert accounts.calls == ["/usage/reserve_beta", "/usage/settle"]
 
 
 @pytest.fixture

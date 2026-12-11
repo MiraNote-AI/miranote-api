@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import io
 import os
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -49,6 +50,14 @@ def beta(monkeypatch):
     monkeypatch.setattr(main, "_generate", generate)
     monkeypatch.setattr(main.stylizer, "stylize", lambda *args: models.append("stylize") or _png())
     monkeypatch.setattr(main.border, "ai_outline_border", lambda *args: models.append("ai_outline") or b"png")
+    monkeypatch.setattr(main, "_get_client", lambda: SimpleNamespace(models=SimpleNamespace(
+        generate_content=lambda **kw: models.append("describe") or SimpleNamespace(text="a description"))))
+
+    async def prompted_cutout(raw, prompt, timings):
+        models.append("cutout")
+        return b"png", [0, 0, 1, 1], {}
+
+    monkeypatch.setitem(main.PROMPT_CUTOUT_MODES, main.config.DEFAULT_PROMPT_CUTOUT_MODE, prompted_cutout)
     return TestClient(main.app), accounts, models
 
 
@@ -62,6 +71,11 @@ ROUTES = [
     ("ai_outline", "image_edit",
      lambda http: http.post("/border", params={"mode": "ai_outline", "prompt": "a thin white line"},
                             files={"file": ("a.png", b"img")}, headers=BETA)),
+    ("describe", "describe",
+     lambda http: http.post("/describe", files={"file": ("a.png", b"img")}, headers=BETA)),
+    ("cutout", "describe",
+     lambda http: http.post("/cutout", params={"prompt": "the dog"}, files={"file": ("a.png", _png())},
+                            headers=BETA)),
 ]
 
 
