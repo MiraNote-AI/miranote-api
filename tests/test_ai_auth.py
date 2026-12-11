@@ -25,7 +25,7 @@ from starlette.background import BackgroundTask
 
 import ai_auth
 import beta_auth
-from fake_accounts import FakeAccounts
+from fake_accounts import INTERNAL_SECRET, FakeAccounts
 
 
 def _app():
@@ -427,6 +427,40 @@ def test_startup_log_says_whether_beta_metering_is_on(monkeypatch, capsys, meter
     ai_auth.install(FastAPI())
     logged = [line for line in capsys.readouterr().out.splitlines() if "gate active" not in line]
     assert logged == lines
+
+
+# -- X-Internal-Secret: another AI service forwarding an already-metered call --
+
+
+def _caller(fake, token):
+    if token == "user":
+        return fake.headers()
+    return dict(BETA, **{"X-Request-ID": str(uuid.uuid4())})
+
+
+@pytest.mark.parametrize("token", ["user", "beta"])
+def test_the_internal_secret_skips_metering(client, fake, token):
+    headers = dict(_caller(fake, token), **{"X-Internal-Secret": INTERNAL_SECRET})
+    assert client.post("/expand", headers=headers).status_code == 200
+    assert fake.rows == {}
+
+
+@pytest.mark.parametrize("token", ["user", "beta"])
+def test_a_wrong_internal_secret_is_metered(client, fake, token):
+    headers = dict(_caller(fake, token), **{"X-Internal-Secret": "not-" + INTERNAL_SECRET})
+    assert client.post("/expand", headers=headers).status_code == 200
+    assert fake.statuses("expand") == ["ok"]
+
+
+@pytest.mark.parametrize("token", ["user", "beta"])
+def test_the_internal_secret_through_the_tunnel_is_ignored(client, fake, token):
+    """cloudflared adds Cf-Connecting-IP to everything it forwards; the AI
+    services call each other on loopback. So the right secret arriving
+    through the tunnel has leaked, and the call is metered like any other,
+    as the accounts service refuses it on its own internal routes."""
+    headers = dict(_caller(fake, token), **{"X-Internal-Secret": INTERNAL_SECRET, "Cf-Connecting-IP": "203.0.113.7"})
+    assert client.post("/expand", headers=headers).status_code == 200
+    assert fake.statuses("expand") == ["ok"]
 
 
 @pytest.mark.parametrize(

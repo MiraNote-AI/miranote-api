@@ -304,16 +304,17 @@ def accounts(monkeypatch):
     return fake
 
 
-def test_rounds_not_metered(client, fake_model, accounts):
+def test_rounds_are_metered_as_collections_round(client, fake_model, accounts):
+    """/collections/rounds/1, /2 and /shorten share one feature bucket
+    (api #151 follow-up): each call reserves and settles its own request id."""
     fake_model.reply("r1", REPLY).reply("r2", REPLY).reply("rs", REPLY)
-    headers = accounts.headers()
-    assert _post1(client, headers=headers).status_code == 200
-    assert _post2(client, headers=headers).status_code == 200
-    r = client.post("/collections/rounds/shorten", headers=headers,
+    assert _post1(client, headers=accounts.headers()).status_code == 200
+    assert _post2(client, headers=accounts.headers()).status_code == 200
+    r = client.post("/collections/rounds/shorten", headers=accounts.headers(),
                     json={"items": [{"key": "a", "name": "b", "same_part": "c"}]})
     assert r.status_code == 200
     assert [c["call"] for c in fake_model.calls] == ["r1", "r2", "rs"]
-    assert accounts.rows == {}
+    assert accounts.statuses("collections_round") == ["ok", "ok", "ok"]
 
 
 # The third-version prompts of the draft (feature-photo-trigger/repeat themes,

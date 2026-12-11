@@ -19,6 +19,10 @@ ROUTES = [
     ("/polish", {"text": "x"}, ["Polished."], "expand"),
     ("/rewrite", {"text": "x", "instruction": "warmer"}, ["Warmer."], "expand"),
     ("/mood", {"text": "a page"}, ["calm"], "mood"),
+    ("/clean", {"text": "x"}, ["Clean."], "expand"),
+    ("/shorten", {"text": "x"}, ["Short."], "expand"),
+    ("/keywords", {"text": "x"}, ['[{"term": "x", "score": 5}]'], "expand"),
+    ("/caption", {"text": "x"}, ["A caption."], "expand"),
 ]
 
 

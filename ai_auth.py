@@ -11,10 +11,10 @@ Replaces beta_auth.install on every AI service. A request carries
   charged) on anything else. The settle itself runs after the response is
   sent, not before (api #123, #112 follow-up: see `_attach_settle`),
   so a slow or unreachable accounts service never delays or fails the
-  caller's answer. Any other route (/describe, /clean, transcription, ...)
-  asks the accounts service whether the user still exists (/usage/user,
-  one primary-key read), so a deleted account is cut off at once there
-  too (design 3.2, 6.1); or
+  caller's answer. Any other route (whisper-engine transcription,
+  local-only /cutout, ...) asks the accounts service whether the user still
+  exists (/usage/user, one primary-key read), so a deleted account is cut
+  off at once there too (design 3.2, 6.1); or
 - the shared beta token (beta_auth), accepted while ACCEPT_BETA_TOKENS is on
   (default) so TestFlight builds without sign-in keep working, under
   beta_auth's rate limit. While METER_BETA_TOKENS is on (it is off unless
@@ -51,11 +51,21 @@ Turn METER_BETA_TOKENS on only once the accounts service answers on
 ACCOUNTS_URL with its database migrated, every AI service holds the
 secret, and the app shows a plan "beta" 429 as a daily limit, not the Plus
 paywall: before that, every metered beta call would answer 503.
+
+A request also carrying a valid X-Internal-Secret (ACCOUNTS_INTERNAL_SECRET)
+skips reserve/settle on a metered route: another AI service has already
+metered the call under its own feature (chatbot forwarding a tool call to
+text-clean-expand under the turn's "chat" charge) and attaches it so the
+same unit is not billed twice. The caller's own Authorization header still
+goes through the usual checks above it. A request that came through the
+Cloudflare tunnel (it carries Cf-Connecting-IP) never counts as internal,
+secret or not, as the accounts service fences its own internal routes.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import threading
@@ -97,6 +107,16 @@ COST_USD = {
     "image_edit": 0.04,
     "photo_push": 0.01,
     "mood": 0.0005,
+    # A single Gemini vision call (/describe, and /cutout's prompted modes):
+    # cheaper than a drawn image, pricier than a text-only "expand" call.
+    "describe": 0.01,
+    # One qwen3.7-flash call over a handful of small (336px) photos -- lighter
+    # than photo_push's two-call compose over full-size ones.
+    "collections_round": 0.005,
+    # YanYi is a partner-hosted endpoint with no published per-call or
+    # per-minute rate; this estimate follows published hosted-ASR pricing
+    # (OpenAI Whisper API: $0.006/minute) for a typical short voice note.
+    "transcribe": 0.006,
 }
 
 # Tests swap in an httpx transport (a fake accounts service, or the real one
@@ -215,6 +235,20 @@ def _internal_headers() -> Dict[str, str]:
     if not secret:
         raise AccountsUnavailable("ACCOUNTS_INTERNAL_SECRET is not set")
     return {"X-Internal-Secret": secret}
+
+
+def _is_internal_call(request) -> bool:
+    """True when another AI service attached the same secret it uses to
+    call the accounts service (same trust boundary: server-side only,
+    never sent to a client). Never for a request cloudflared forwarded
+    (Cf-Connecting-IP): the AI services call each other on loopback, so a
+    secret arriving through the tunnel has leaked, and is ignored the way
+    poc/accounts/usage.py's internal_caller refuses it."""
+    if request.headers.get("cf-connecting-ip") is not None:
+        return False
+    secret = os.environ.get("ACCOUNTS_INTERNAL_SECRET", "").strip()
+    header = request.headers.get("X-Internal-Secret")
+    return bool(secret) and bool(header) and hmac.compare_digest(header.encode(), secret.encode())
 
 
 def reserve(user_id: uuid.UUID, feature: str, request_id: uuid.UUID, model: str) -> httpx.Response:
@@ -454,6 +488,9 @@ def install(
             if spec is None or request.method != "POST" or (spec.applies is not None and not spec.applies(request)):
                 return await call_next(request)
 
+            if _is_internal_call(request):
+                return await call_next(request)
+
             # Every beta caller shares one bucket per route (api #41): no
             # per-caller identity to check or lock, just a flat daily cap.
             request_id = _request_id(request.headers.get("X-Request-ID"))
@@ -490,6 +527,9 @@ def install(
                 return _reject(503, "accounts_unavailable", "sign-in service unavailable, try again shortly")
             if not exists:
                 return _reject(401, "unknown_user", "this account no longer exists; sign in again")
+            return await call_next(request)
+
+        if _is_internal_call(request):
             return await call_next(request)
 
         request_id = _request_id(request.headers.get("X-Request-ID"))

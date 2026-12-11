@@ -333,7 +333,7 @@ def test_unknown_or_deleting_user_is_401(client):
 
 
 def test_unknown_feature_is_400(client):
-    assert reserve(client, new_user(), "transcribe").status_code == 400
+    assert reserve(client, new_user(), "nonexistent").status_code == 400
 
 
 def test_parallel_reserves_cannot_overshoot_the_cap(client):
@@ -365,7 +365,7 @@ def test_reserve_beta_writes_a_row_with_no_user_tagged_beta(client):
 
 
 def test_reserve_beta_unknown_feature_is_400(client):
-    assert reserve_beta(client, "transcribe").status_code == 400
+    assert reserve_beta(client, "nonexistent").status_code == 400
 
 
 def test_beta_daily_cap_reached_is_429_with_plan_beta(client):
@@ -378,6 +378,31 @@ def test_beta_daily_cap_reached_is_429_with_plan_beta(client):
     assert body["reason"] == "quota" and body["feature"] == "chat" and body["plan"] == "beta" and body["limit"] == 2
     tomorrow = dt.datetime.now(dt.timezone.utc).date() + dt.timedelta(days=1)
     assert body["resets_at"] == tomorrow.isoformat() + "T00:00:00+00:00"
+
+
+def test_free_describe_cap_is_429_with_a_ledger_row(client):
+    """describe, collections_round and transcribe are new caps (api #151
+    follow-up): this proves a signed-in request over one of them lands in
+    the same reserve/quota path chat already uses, not a special case."""
+    user = new_user()
+    add_usage(user, "describe", n=20)
+    r = reserve(client, user, "describe")
+    assert r.status_code == 429
+    body = r.json()
+    assert body["reason"] == "quota" and body["feature"] == "describe" and body["limit"] == 20
+    assert len(ledger(user)) == 20
+
+
+def test_beta_describe_cap_is_429_with_a_ledger_row(client):
+    """Same as above, for the shared beta token's flat daily cap."""
+    main.app.state.beta_caps["describe"] = 2
+    for _ in range(2):
+        assert reserve_beta(client, "describe").status_code == 200
+    r = reserve_beta(client, "describe")
+    assert r.status_code == 429
+    body = r.json()
+    assert body["reason"] == "quota" and body["feature"] == "describe" and body["plan"] == "beta"
+    assert len(beta_ledger("describe")) == 2
 
 
 def test_beta_cap_counts_only_todays_ok_and_pending_rows(client):
