@@ -54,7 +54,9 @@ skips reserve/settle on a metered route: another AI service has already
 metered the call under its own feature (chatbot forwarding a tool call to
 text-clean-expand under the turn's "chat" charge) and attaches it so the
 same unit is not billed twice. The caller's own Authorization header still
-goes through the usual checks above it.
+goes through the usual checks above it. A request that came through the
+Cloudflare tunnel (it carries Cf-Connecting-IP) never counts as internal,
+secret or not, as the accounts service fences its own internal routes.
 """
 
 from __future__ import annotations
@@ -234,7 +236,12 @@ def _internal_headers() -> Dict[str, str]:
 def _is_internal_call(request) -> bool:
     """True when another AI service attached the same secret it uses to
     call the accounts service (same trust boundary: server-side only,
-    never sent to a client)."""
+    never sent to a client). Never for a request cloudflared forwarded
+    (Cf-Connecting-IP): the AI services call each other on loopback, so a
+    secret arriving through the tunnel has leaked, and is ignored the way
+    poc/accounts/usage.py's internal_caller refuses it."""
+    if request.headers.get("cf-connecting-ip") is not None:
+        return False
     secret = os.environ.get("ACCOUNTS_INTERNAL_SECRET", "").strip()
     header = request.headers.get("X-Internal-Secret")
     return bool(secret) and bool(header) and hmac.compare_digest(header.encode(), secret.encode())
