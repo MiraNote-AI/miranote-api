@@ -307,6 +307,7 @@ def test_selection_with_no_replacement_left_is_a_502_not_charged(client, monkeyp
     assert r.status_code == 502, r.text
     assert r.json() == {"detail": "LLM reply left nothing for the selected words"}
     if path == "/rewrite":
+        accounts.wait_for_settle("expand")
         assert accounts.statuses("expand") == ["failed"]
     assert len(fake_llm.chat.completions.calls) == 1
     assert "Selection: the model gave no replacement" in capsys.readouterr().out
@@ -594,6 +595,7 @@ def test_expand_insert_with_only_repeats_is_a_502_not_charged(client, monkeypatc
 
     assert r.status_code == 502, r.text
     assert r.json() == {"detail": "LLM reply added nothing to the note"}
+    accounts.wait_for_settle("expand")
     assert accounts.statuses("expand") == ["failed"]
     assert len(fake_llm.chat.completions.calls) == 1  # no grounding check on nothing
     assert "Expand: the model gave no addition" in capsys.readouterr().out
@@ -716,6 +718,7 @@ def test_expand_insert_failed_grounded_rewrite_is_a_502_not_charged(client, monk
     r = TestClient(test_client.app).post("/expand", json=LUNCH, headers=accounts.headers())
 
     assert r.status_code == 502
+    accounts.wait_for_settle("expand")
     assert accounts.statuses("expand") == ["failed"]
     calls = fake_llm.chat.completions.calls
     assert len(calls) == 3
@@ -1031,6 +1034,7 @@ def test_expand_insert_with_nothing_but_copies_is_a_502_not_charged(client, monk
 
     assert r.status_code == 502, r.text
     assert r.json() == {"detail": "LLM reply added nothing to the note"}
+    accounts.wait_for_settle("expand")
     assert accounts.statuses("expand") == ["failed"]
     assert len(fake_llm.chat.completions.calls) == 1
     assert "Expand: the model gave no addition" in capsys.readouterr().out

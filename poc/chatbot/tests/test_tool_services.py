@@ -189,6 +189,7 @@ def test_a_writers_tool_calls_do_not_draw_from_the_expand_bucket(svc):
         _says("Done."),
     ], headers, notes=[])
     assert [r["path"] for r in reached] == ["/clean", "/expand", "/polish"]
+    accounts.wait_for_settle("chat")
     assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok", "beta": False}
     assert accounts.statuses("expand") == []
 
@@ -203,6 +204,7 @@ def test_a_writer_over_the_expand_cap_can_still_use_a_text_tool(svc):
     assert [r["path"] for r in reached] == ["/expand"]
     assert json.loads(body["tool_trace"][0]["result_preview"]) == {"original": "a note", "expanded": "a note (done)"}
     # The chat turn still answered, so its own unit is charged.
+    accounts.wait_for_settle("chat")
     assert accounts.statuses("chat") == ["ok"]
     assert accounts.statuses("expand") == []
 
@@ -234,6 +236,8 @@ def test_a_signed_in_writers_look_reaches_describe_and_is_metered(svc):
     assert uuid.UUID(describe_request_id) != uuid.UUID(headers["X-Request-ID"])
     # /describe is metered as "describe" (api #151 follow-up): the turn's own
     # chat unit and the look's describe unit are each their own row.
+    accounts.wait_for_settle("chat")
+    accounts.wait_for_settle("describe")
     assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok", "beta": False}
     assert accounts.rows[describe_request_id] == {"feature": "describe", "status": "ok", "beta": False}
 

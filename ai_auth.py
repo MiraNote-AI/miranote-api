@@ -8,7 +8,10 @@ Replaces beta_auth.install on every AI service. A request carries
   call), then
   a metered route reserves one unit with the accounts service before the
   handler runs and settles it after: `ok` on a 2xx answer, `failed` (not
-  charged) on anything else. Any other route (whisper-engine transcription,
+  charged) on anything else. The settle itself runs after the response is
+  sent, not before (api #123, #112 follow-up: see `_attach_settle`),
+  so a slow or unreachable accounts service never delays or fails the
+  caller's answer. Any other route (whisper-engine transcription,
   local-only /cutout, ...) asks the accounts service whether the user still
   exists (/usage/user, one primary-key read), so a deleted account is cut
   off at once there too (design 3.2, 6.1); or
@@ -73,6 +76,7 @@ from typing import Any, Callable, Dict, Iterable, Mapping, Optional
 
 import httpx
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask, BackgroundTasks
 
 import beta_auth
 
@@ -326,6 +330,51 @@ def _reason(response: httpx.Response) -> Optional[str]:
         return None
 
 
+# api #123 (#112 follow-up): settles run after the response is sent, not
+# before it, so a slow or unreachable accounts service never adds its own
+# latency to the caller's answer.
+#
+# The normal path (`_attach_settle`) hangs settle off the response itself
+# as a Starlette BackgroundTask: Response.__call__ sends the body, then
+# awaits `.background`, inside the same request's ASGI call -- so it
+# always runs to completion before that call returns, in production and
+# under a plain `TestClient(app)` alike. It reaches settle() through
+# anyio's run_in_threadpool, not the asyncio default executor reserve,
+# user_exists and verify_access_token share.
+#
+# The rare path where the handler raised an uncaught exception has no
+# response to hang a background task off, so it falls back to
+# `_settle_in_background`, firing settle() as its own asyncio task through
+# asyncio.to_thread -- the event loop's default executor (the same bounded
+# ThreadPoolExecutor, min(32, os.cpu_count() + 4) workers in CPython, that
+# reserve/user_exists/verify_access_token use). That task's lifetime is
+# tied to the event loop staying up, which a real, long-running service's
+# one event loop always does; a test harness exercising this path needs a
+# persistent TestClient portal (`with TestClient(app) as c:`) for the same
+# reason -- see tests/test_ai_auth.py's `client` fixture.
+#
+# Either way settle() never raises, so a settle that never lands just
+# leaves its row pending (see settle()'s docstring) rather than failing or
+# crashing the task.
+_background_settles: set = set()
+
+
+def _settle_in_background(ticket: "Ticket", ok: bool) -> None:
+    task = asyncio.create_task(asyncio.to_thread(ticket.settle, ok))
+    _background_settles.add(task)
+    task.add_done_callback(_background_settles.discard)
+
+
+def _attach_settle(response, ticket: "Ticket", ok: bool) -> None:
+    task = BackgroundTask(ticket.settle, ok)
+    if response.background is not None:
+        tasks = BackgroundTasks()
+        tasks.tasks = [response.background, task]
+        response.background = tasks
+    else:
+        response.background = task
+
+
 def settle(request_id: uuid.UUID, feature: str, ok: bool) -> None:
     """Never raises: a settle that does not arrive leaves the row pending,
     which still counts -- the safe side for cost: toward the caps for its
@@ -395,11 +444,11 @@ async def _serve_metered(request, call_next, request_id: uuid.UUID, feature: str
     try:
         response = await call_next(request)
     except Exception:
-        await asyncio.to_thread(ticket.settle, False)
+        _settle_in_background(ticket, False)
         raise
     ok = 200 <= response.status_code < 300
     if not (ok and ticket.taken):
-        await asyncio.to_thread(ticket.settle, ok)
+        _attach_settle(response, ticket, ok)
     return response
 
 
