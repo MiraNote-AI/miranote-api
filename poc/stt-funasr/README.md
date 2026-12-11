@@ -34,12 +34,16 @@ design in `debug/stt-eval/CLOSE_LOOP.md`), ported, not re-derived:
    `clean` -- `text` stays the step-4 transcript: pure fillers (en4, e4, a4, um, uh
    and close variants; e2 only as a standalone token) are removed, and an
    immediate repeat of 1-3 tokens ("wo3, wo3 jue2de" / "I I went") keeps
-   only the last copy. Same rules as the eval's `--clean` scoring view
-   (`loop2/score2.py`), except a single Chinese character doubled with
-   nothing between (gang1gang1, ma1ma1, ling2ling2) is a word and is kept,
-   and a repeat holding a term (a request hotword, or an English word inside
-   Chinese text: "AI mode, AI mode") is kept, since speakers repeat terms on
-   purpose. Discourse words (na4ge, zhe4ge, jiu4shi4) are never touched.
+   only the last copy; so does an English word cut off with a dash and
+   restarted ("pro- program"). Same rules as the eval's `--clean` scoring
+   view (`loop2/score2.py`), except repeats that are words or said on
+   purpose are kept: one or two Chinese characters doubled with nothing
+   between (gang1gang1, ma1ma1, ling2ling2; yan2jiu1yan2jiu1,
+   yi1ge4yi1ge4), "had had", "that that", "bye bye", an interjection said
+   three or more times ("no no no", "dui4, dui4, dui4"), and a repeat
+   holding a term (a request hotword, or an English word inside Chinese
+   text: "AI mode, AI mode"). Discourse words (na4ge, zhe4ge, jiu4shi4) are
+   never touched.
 
 There is no LLM pass in this service. K, the threshold, the gate and the
 cleanup rules are not to be changed here without a new measurement in that
