@@ -13,6 +13,7 @@ import unittest
 from unittest import mock
 
 import httpx
+import pytest
 
 import config
 import main
@@ -20,6 +21,16 @@ from generate import generate_presets, http_client
 from generate.http_client import ProviderError
 
 os.environ.setdefault("BETA_TOKENS", "test-token")
+
+
+@pytest.fixture(autouse=True)
+def _beta_accounts(monkeypatch):
+    """/generate is metered (image_generate); the beta token now reserves
+    against the accounts service too (api #41)."""
+    from fake_accounts import FakeAccounts
+
+    FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
 _THROTTLED = ProviderError(
     'POST generation -> 429 {"code":"Throttling.RateQuota","message":'
