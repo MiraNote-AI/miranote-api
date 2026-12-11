@@ -59,8 +59,10 @@ LIMIT=$((MAX_MB * 1024 * 1024))
 DAY=86400
 now=$(date +%s)
 stamp() { date '+%Y-%m-%d %H:%M:%S'; }
-# BSD stat on macOS (where the beta runs), GNU stat on the Linux CI runner.
-mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1"; }
+# GNU stat on the Linux CI runner, BSD stat on macOS (where the beta runs).
+# GNU first: BSD rejects -c, while GNU reads "-f %m" as a filesystem query
+# and prints the mount point without an error.
+mtime() { stat -c %Y "$1" 2>/dev/null || stat -f %m "$1"; }
 age_days() { echo $(( (now - $(mtime "$1")) / DAY )); }
 
 status=0
