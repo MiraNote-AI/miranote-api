@@ -49,8 +49,9 @@ so it works offline once the page is loaded.
 
 ## Transcription engine
 
-`/transcribe` is served by one of two engines, chosen at startup with
-`TRANSCRIBE_ENGINE`:
+`/transcribe` is served by one of three engines (`whisper`, `yanyi`, `funasr`),
+chosen at startup with `TRANSCRIBE_ENGINE`; the table compares the first two,
+`funasr` is described under "Using the self-hosted STT service":
 
 | | `whisper` (default) | `yanyi` |
 |---|---|---|
@@ -97,6 +98,103 @@ The key is a **partner** key: it authorises `/v1/transcribe` and nothing else,
 so the `/v1/user/*` quota endpoints answer `token_invalid`. There is no way to
 read remaining budget from here; an exhausted account first shows up as a 402
 with detail `budget_exhausted`.
+
+### Using the self-hosted STT service (`funasr` engine)
+
+```bash
+TRANSCRIBE_ENGINE=funasr
+STT_FUNASR_URL=http://127.0.0.1:8790   # default; the service is loopback-only
+STT_FUNASR_TOKEN=<token configured for the service>
+STT_FUNASR_TIMEOUT=25
+```
+
+The engine name is historical: the service now runs Qwen3-ASR-1.7B on this
+same Mac, reached over loopback; see `../stt-funasr/`. It decodes once, picks
+the request's hotwords that match what it heard, decodes again with those
+terms and the page's preceding text as context, and keeps only the context
+edits that sound like the audio (see "Per-user context" below). Its `text`
+is final and comes back as `raw_text` unchanged: the LLM correction pass is
+skipped (`corrected_text` `null`, `correction_status` `"skipped"`, whatever
+`correct` says), because the same pass on top of this transcript was measured
+worse (`debug/stt-eval/loop3/RESULT.md`: real-voice MER 3.98 -> 6.21, 10
+hallucinated terms). Correction still runs on the Whisper fallback. The
+service's rule cleanup comes back alongside as `clean_text` (fillers and
+stutter repeats removed); it is `null` when Whisper answered.
+
+The service can be stopped, so **any** failure (timeout, refused, bad token,
+5xx, malformed body) is logged and that request is answered by local Whisper
+instead. The user's request never fails because the service is down. Whisper
+is therefore preloaded in this mode too, and the response says what happened:
+`engine` is `whisper` and `fallback_from` is `"funasr"` on a fallback, while
+`fallback_from` is `null` otherwise. `GET /health` reports `funasr:
+ok|unreachable|unconfigured`, probed once at startup. The service refuses to
+start with `funasr` selected and no URL or token. With `correct` on, a call
+reserves a "transcribe" unit as Whisper does (api #153), because a fallback
+may run the paid correction pass; when the self-hosted service answered, the
+unit is handed back uncharged. With `correct=false` it is unmetered. A
+beta-token call reserves only while `METER_BETA_TOKENS` is on.
+
+## Per-user context (`context` field)
+
+The app builds a small personal context **on the device** and sends it with
+each request. The server uses it for that request only: it is never stored and
+never logged (the log line carries counts, nothing else).
+
+`POST /transcribe` takes an optional multipart text field `context`, a JSON
+string:
+
+```json
+{
+  "hotwords": ["MiraNote", "Trader Joe's", "onboarding"],
+  "corrections": [{"from": "TJ", "to": "Trader Joe's"}],
+  "history": "text already on the page before this recording"
+}
+```
+
+- `hotwords`: the user's frequent names, places, brand words, and English words
+  that appear inside Chinese text. Up to 500, most important first (the funasr
+  engine sends the whole list and its own retrieval step picks the terms
+  relevant to this clip, see below).
+- `corrections`: pairs the user fixed by hand on earlier transcripts
+  (`from` = what the engine heard, `to` = what they meant). Most recent or most
+  repeated first.
+- `history`: the text on the page just before where this recording goes. Only
+  the last 300 characters are kept.
+
+Limits. Anything over is cut **silently**
+by order (first items are kept), so send the most important first:
+
+| | limit |
+|---|---|
+| `hotwords` | 500 items |
+| `corrections` | 100 pairs |
+| each string | 1-40 characters; empty or longer strings are dropped, not shortened |
+| `history` | last 300 characters |
+| whole field | 16 KB (UTF-8); if over, items are dropped from the tail of the longer list |
+
+Exact duplicates are removed; case variants are kept. Only a structurally broken field is
+an error: invalid JSON, a non-object, `hotwords` not a list, `corrections`
+not a list, or `history` not a string answers **400** with `{"detail": "Bad context field: ..."}`. A field
+over 1 MB is also a 400. An absent or blank field behaves exactly as before.
+
+Where it goes:
+
+| stage | use |
+|---|---|
+| `funasr` engine | the full lexicon, up to `user_context.MAX_HOTWORDS` (500) terms: the `to` side of each correction first, then `hotwords` in the order sent, deduped. The service runs phonetic retrieval over this list against what it actually heard and biases decoding toward only the terms it retrieved -- see `../stt-funasr/README.md`. `history` goes along as the service's preceding-text context |
+| Whisper (engine, or fallback when the service is down) | the same terms as a short `initial_prompt` (at most 40 terms / 200 characters) |
+| LLM correction pass | **not used.** Measured harmful (`debug/stt-eval/ctx_eval/CORRECTION.md`): a text-only correction model has no access to the audio, so it cannot tell "this is a word this user sometimes uses" from "this is the word in this recording" -- every traceable case of the context block changing a word inserted a vocabulary term the speaker did not say. The correction prompt is the original one, unchanged by context |
+| `yanyi` engine | ignored |
+
+`history` is used by the `funasr` engine only.
+
+Example:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" -F "file=@clip.m4a" \
+  -F 'context={"hotwords":["MiraNote"],"corrections":[{"from":"TJ","to":"Trader Joe'"'"'s"}]}' \
+  "http://localhost:8005/transcribe"
+```
 
 ## LLM configuration
 
@@ -240,7 +338,7 @@ Response:
 | Value     | `corrected_text` | When |
 |-----------|------------------|------|
 | `ok`      | LLM-corrected string | LLM call succeeded |
-| `skipped` | `null`               | `correct=false`, or no `LLM_API_KEY`, or `raw_text` is empty |
+| `skipped` | `null`               | `correct=false`, or no `LLM_API_KEY`, or `raw_text` is empty, or the self-hosted service answered (`funasr` engine) |
 | `failed`  | `null`               | LLM call errored after retries (rate-limit exhausted, quota, network, ...). Server stderr logs the underlying error. |
 
 Clients that just want "best available text" should read `corrected_text
