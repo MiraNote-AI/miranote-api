@@ -451,6 +451,21 @@ def test_parallel_reserve_betas_cannot_overshoot_the_cap(client):
     assert len(beta_ledger("expand")) == 10
 
 
+def test_parallel_retries_of_one_failed_beta_request_run_once(client):
+    """A failed request retried with its own id runs again, once: eight
+    retries of it at once take one 200 and seven duplicate_request, as a
+    signed-in user's do (whose row lock comes before the duplicate check).
+    More than one 200 would be several model calls on one ledger row."""
+    request_id = uuid.uuid4()
+    assert reserve_beta(client, "expand", request_id).status_code == 200
+    assert settle(client, request_id, "failed").status_code == 200
+    with ThreadPoolExecutor(8) as pool:
+        answers = list(pool.map(lambda _: reserve_beta(client, "expand", request_id), range(8)))
+    assert sorted(a.status_code for a in answers) == [200] + [409] * 7
+    assert {a.json()["reason"] for a in answers if a.status_code == 409} == {"duplicate_request"}
+    assert [row[0] for row in beta_ledger("expand")] == ["pending"]
+
+
 def test_settle_records_cost_for_a_beta_row(client):
     request_id = uuid.uuid4()
     reserve_beta(client, "image_generate", request_id)

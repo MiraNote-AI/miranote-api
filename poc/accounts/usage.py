@@ -188,6 +188,16 @@ async def reserve_beta(body: ReserveBetaRequest, request: Request):
         raise HTTPException(400, detail="unknown feature")
     now = _now()
     async with request.app.state.engine.begin() as conn:
+        # Every beta caller shares one counter per feature (no user row to
+        # lock): serialize on (beta, feature) so parallel calls cannot all
+        # pass the quota check before any insert commits. Taken before the
+        # duplicate check too, as reserve takes the user's row lock first:
+        # parallel retries of one failed id would otherwise all see it
+        # failed and each run again on the one row. Transaction-scoped, so
+        # it is released at commit/rollback and is safe under a
+        # transaction-mode pooler (db.py).
+        await conn.execute(select(func.pg_advisory_xact_lock(func.hashtext("beta"), func.hashtext(body.feature))))
+
         existing = (
             await conn.execute(select(ai_usage).where(ai_usage.c.request_id == body.request_id))
         ).one_or_none()
@@ -200,13 +210,6 @@ async def reserve_beta(body: ReserveBetaRequest, request: Request):
         paused = await budget.paused(conn, body.feature, request.app.state.budgets, now)
         if paused is not None:
             return JSONResponse(paused, status_code=503)
-
-        # Every beta caller shares one counter per feature (no user row to
-        # lock): serialize check-then-insert on (beta, feature) so parallel
-        # calls cannot all pass the quota check before any insert commits.
-        # Transaction-scoped, so it is released at commit/rollback and is
-        # safe under a transaction-mode pooler (db.py).
-        await conn.execute(select(func.pg_advisory_xact_lock(func.hashtext("beta"), func.hashtext(body.feature))))
 
         quota = await budget.beta_quota(conn, body.feature, body.units, request.app.state.beta_caps, now)
         if quota is not None:
