@@ -19,7 +19,8 @@ debug/stt-eval/CLOSE_LOOP.md):
     3. h1: Qwen3-ASR again with the context "<terms label> t1, t2...\n
        <history label> <last 300 chars of history>" in the system prompt.
     4. Gate (gate.py): take h1's span over h0 only for a replacement of 6
-       tokens or fewer with phone distance <= 0.7.
+       tokens or fewer with phone distance <= 0.7 that keeps every negation,
+       number and pronoun and is not a tone-only change.
     Clips shorter than 1.5 s skip steps 3-4 and keep h0. The result is D_new.
     5. Cleanup (disfluency.py): pure fillers dropped and immediate stutter
        repeats collapsed, by rule, returned as `clean`; `text` stays D_new.

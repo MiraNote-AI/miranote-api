@@ -11,11 +11,37 @@ version only if both spans are short (<= maxlen tokens) and their phonetic
 distance (shared pinyin->ARPAbet phone set, phones.py) is <= thr. Pure
 insertions and deletions are never taken. So context can fix how a word is
 spelled (entities, English terms), never what was said.
+
+Sound-alike is not same-meaning, so a replacement is also refused when it
+changes a word that carries the meaning on its own: a negation (can -> can't,
+bu4), a number (15 -> 50, thirteen -> thirty, si4 -> shi2) or a pronoun
+(he -> she), or when it only changes Chinese tones (mai3 "buy" -> mai4
+"sell"). Tones are dropped in the phone comparison, so this is checked apart.
 """
 import difflib
 import re
 
 from phones import dist as phon_dist
+from phones import tone_only_change
+
+# Units (gate.units keys) whose change alters what was said, whatever it
+# sounds like. CJK: bu4 mei2 wu2 wei4 bie2; ling2..yi4 and liang3; wo3 ni3
+# nin2. The three written forms of ta1 (he/she/it) sound the same, so the
+# audio cannot tell them apart and a swap between them is not a change.
+# English "i" is left out: it is also the letter ("A I" -> "AI").
+NEGATIONS = {"not", "no", "never", "cannot", "nor", "none", "nobody", "nothing",
+             "neither", "nowhere"} | set("\u4e0d\u6ca1\u65e0\u672a\u522b")
+NUMBERS = {"zero", "one", "two", "three", "four", "five", "six", "seven", "eight",
+           "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
+           "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty",
+           "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred",
+           "thousand", "million", "billion"} | set(
+    "\u96f6\u3007\u4e00\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b"
+    "\u4e5d\u5341\u767e\u5343\u4e07\u4ebf")
+PRONOUNS = {"me", "my", "mine", "you", "your", "yours", "he", "him", "his",
+            "she", "her", "hers", "it", "its", "we", "us", "our", "ours", "they",
+            "them", "their", "theirs"} | set("\u6211\u4f60\u60a8")
+TA1 = set("\u4ed6\u5979\u5b83")
 
 UNIT = re.compile(r"[\u3400-\u9fff]|[A-Za-z0-9']+|[^\sA-Za-z0-9\u3400-\u9fff]+|\s+")
 CONTENT = re.compile(r"[\u3400-\u9fff]|[A-Za-z0-9']+")
@@ -40,6 +66,20 @@ def span_text(us):
     return s
 
 
+def meaning_marks(us):
+    """The negations, numbers and pronouns of a span, in order. A negation is
+    one mark whatever its form, so can't -> won't is not a change of polarity."""
+    out = []
+    for u, k in us:
+        if u.lower().endswith("n't") or k in NEGATIONS:
+            out.append("<neg>")
+        elif re.search(r"\d", k) or k in NUMBERS or k in PRONOUNS:
+            out.append(k)
+        elif k in TA1:
+            out.append("<ta1>")
+    return out
+
+
 def merge(a_text, b_text, thr, maxlen):
     """Return (merged text, number of accepted h1 edits)."""
     ua, ub = units(a_text), units(b_text)
@@ -54,8 +94,12 @@ def merge(a_text, b_text, thr, maxlen):
             continue
         if (a1 - a0) > maxlen or (b1 - b0) > maxlen or (a1 == a0) or (b1 == b0):
             continue  # pure insertions/deletions and long rewrites are never taken
-        sa = span_text([ua[i] for i in ia[a0:a1]])
-        sb = span_text([ub[i] for i in ib[b0:b1]])
+        span_a, span_b = [ua[i] for i in ia[a0:a1]], [ub[i] for i in ib[b0:b1]]
+        if meaning_marks(span_a) != meaning_marks(span_b):
+            continue  # sounds alike, says something else
+        sa, sb = span_text(span_a), span_text(span_b)
+        if tone_only_change(sa, sb):
+            continue
         if phon_dist(sa, sb) <= thr:
             replace_at[(a0, a1)] = sb
             accepted += 1

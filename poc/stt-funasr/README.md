@@ -23,6 +23,10 @@ design in `debug/stt-eval/CLOSE_LOOP.md`), ported, not re-derived:
 4. Gate (`gate.py`): h1 may change h0 only by replacing a span of at most 6
    tokens with one that sounds alike (phone distance <= 0.7). Anything else
    h1 changed -- the context model rewriting what was said -- is dropped.
+   A replacement that sounds alike but says something else is dropped too:
+   one that adds or removes a negation (n't, not, no, never; bu4, mei2...),
+   changes a number (digits or number words, either language) or a pronoun
+   (he -> she), or changes only Chinese tones (mai3 "buy" -> mai4 "sell").
 
    Clips under 1.5 s skip steps 3-4 and keep h0. An empty context (no
    retrieved terms, no history) also keeps h0 without a second decode.
