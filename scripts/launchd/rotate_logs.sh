@@ -59,7 +59,9 @@ LIMIT=$((MAX_MB * 1024 * 1024))
 DAY=86400
 now=$(date +%s)
 stamp() { date '+%Y-%m-%d %H:%M:%S'; }
-age_days() { echo $(( (now - $(stat -f %m "$1")) / DAY )); }
+# BSD stat on macOS (where the beta runs), GNU stat on the Linux CI runner.
+mtime() { stat -f %m "$1" 2>/dev/null || stat -c %Y "$1"; }
+age_days() { echo $(( (now - $(mtime "$1")) / DAY )); }
 
 status=0
 for log in "$LOG_DIR"/*.log; do
