@@ -4,7 +4,7 @@
 #   ./uninstall_service.sh
 set -euo pipefail
 
-LABEL="com.jiachen.miranote-stt-funasr"
+LABEL="ai.miranote.stt"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 
 launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true

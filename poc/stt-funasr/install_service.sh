@@ -8,7 +8,7 @@
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-LABEL="com.jiachen.miranote-stt-funasr"
+LABEL="ai.miranote.stt"
 PLIST_SRC="$HERE/$LABEL.plist"
 PLIST_DST="$HOME/Library/LaunchAgents/$LABEL.plist"
 PYTHON="$HERE/.venv/bin/python3"

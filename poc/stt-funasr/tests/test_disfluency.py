@@ -57,3 +57,27 @@ def test_repeated_terms_stay():
     assert clean(mug + COMMA + mug + WO) == mug + WO
     assert clean(mug + COMMA + mug + WO, terms=[mug]) == mug + COMMA + mug + WO
     assert clean("I I went") == "I went"                    # all-English text still collapses
+
+
+# The #155 review's examples: repeats that are words or said on purpose.
+@pytest.mark.parametrize("text", [
+    "研究研究",              # yan2jiu1yan2jiu1 "look into it"
+    "一个一个",              # yi1ge4yi1ge4 "one by one"
+    "she had had enough",
+    "I know that that works",
+    "bye bye",
+    "no no no",
+    "对，对，对",        # dui4, dui4, dui4 "right, right, right"
+])
+def test_meaningful_repeats_stay(text):
+    assert clean(text) == text
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("I need a pro- program", "I need a program"),
+    ("no no I went", "no I went"),                     # two "no": a stutter
+    ("it is re-read twice", "it is re-read twice"),   # a word, not a fragment
+    ("give me an answer", "give me an answer"),
+])
+def test_only_dashed_fragments_and_stutters_go(text, expected):
+    assert clean(text) == expected
