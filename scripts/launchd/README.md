@@ -13,7 +13,7 @@ GUI session: it starts at login and launchd restarts it when it dies.
 | `ai.miranote.beta-collections` | photo-collections on 127.0.0.1:8006 | `install_backend_services.sh` |
 | `ai.miranote.beta-healthcheck` | one curl at login that records whether all of the above answer | `install_backend_services.sh` |
 | `ai.miranote.beta-watchdog` | every 2 min, restarts a backend whose `/health` stopped answering | by hand, see below |
-| `ai.miranote.beta-logrotate` | daily at 04:00, rotates every log in `logs/beta` over 10 MB | by hand, see below |
+| `ai.miranote.beta-logrotate` | daily at 04:00, rotates every log in `logs/beta` over 10 MB or 30 days old, purges generations over 90 days | by hand, see below |
 
 Every server is wrapped in `caffeinate -s`, so the Mac stays awake (on AC
 power) for as long as any of them runs. The plists are generated from the
@@ -63,11 +63,13 @@ voice and collections makes paid probe calls; past that it only logs. It
 calls nothing but `/health`. Counters live in `logs/beta/watchdog-state/`;
 delete that directory to reset them.
 
-`rotate_logs.sh` (api #101) copies every `logs/beta/*.log` over 10 MB to
-`<log>.1.gz`, without the `GET /health` access lines that answered 200,
-and truncates the original in place. launchd and the hand-started scripts
-both write the logs in append mode, so nothing is restarted. Three
-generations are kept.
+`rotate_logs.sh` (api #101) copies every `logs/beta/*.log` over 10 MB, or
+whose current generation is over 30 days old, to `<log>.1.gz`, without the
+`GET /health` access lines that answered 200, and truncates the original
+in place. launchd and the hand-started scripts both write the logs in
+append mode, so nothing is restarted. Three generations are kept, and any
+generation over 90 days old is deleted, bounding log retention to 90 days
+per miranote-web #13's privacy policy.
 
 Both run from this checkout and are installed by hand. The flags in the
 plist templates set the limits; edit the template and install again to

@@ -9,6 +9,7 @@ loaded or restarted on the machine running the tests.
 
 from __future__ import annotations
 
+import datetime
 import gzip
 import http.server
 import os
@@ -19,6 +20,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent.parent / "scripts"
@@ -45,6 +47,11 @@ class RotateLogsTest(unittest.TestCase):
     def gz(self, name):
         with gzip.open(self.dir / name, "rt") as f:
             return f.read()
+
+    def touch_days_ago(self, path, days):
+        when = datetime.datetime.now() - datetime.timedelta(days=days)
+        subprocess.run(["touch", "-t", when.strftime("%Y%m%d%H%M"), str(path)],
+                       check=True)
 
     def test_rotates_only_logs_over_the_limit_in_place(self):
         big, small = self.dir / "image-service.log", self.dir / "tunnel-service.log"
@@ -94,6 +101,52 @@ class RotateLogsTest(unittest.TestCase):
         log.write_text(HEALTH * (MB // len(HEALTH) + 1) + failed + OTHER)
         self.rotate("--drop-health")
         self.assertEqual(self.gz("image-service.log.1.gz"), failed + OTHER)
+
+    def test_rotates_a_log_whose_generation_is_older_than_max_days(self):
+        log = self.dir / "chat-service.log"
+        log.write_text("short\n")
+        marker = self.dir / "chat-service.log.rotated-at"
+        # First run only plants the marker; too small and too new to rotate.
+        self.rotate()
+        self.assertTrue(marker.exists())
+        self.assertEqual(log.read_text(), "short\n")
+        self.touch_days_ago(marker, 40)
+        self.rotate()
+        self.assertEqual(log.read_text(), "")
+        self.assertEqual(self.gz("chat-service.log.1.gz"), "short\n")
+        self.assertLess(time.time() - marker.stat().st_mtime, 5)
+
+    def test_keeps_a_log_whose_generation_is_under_max_days(self):
+        log = self.dir / "image-service.log"
+        log.write_text("short\n")
+        self.rotate()
+        marker = self.dir / "image-service.log.rotated-at"
+        self.touch_days_ago(marker, 10)
+        self.rotate()
+        self.assertEqual(log.read_text(), "short\n")
+        self.assertFalse((self.dir / "image-service.log.1.gz").exists())
+
+    def test_purges_a_generation_older_than_purge_days(self):
+        log = self.dir / "voice-service.log"
+        log.write_text("x" * (MB + 1))
+        self.rotate()
+        gz = self.dir / "voice-service.log.1.gz"
+        self.assertTrue(gz.exists())
+        self.touch_days_ago(gz, 100)
+        log.write_text("tiny\n")
+        self.rotate()
+        self.assertFalse(gz.exists())
+        self.assertEqual(log.read_text(), "tiny\n")
+
+    def test_keeps_a_generation_under_purge_days(self):
+        log = self.dir / "text-service.log"
+        log.write_text("x" * (MB + 1))
+        self.rotate()
+        gz = self.dir / "text-service.log.1.gz"
+        self.touch_days_ago(gz, 10)
+        log.write_text("tiny\n")
+        self.rotate()
+        self.assertTrue(gz.exists())
 
     def test_drop_health_keeps_the_lines_of_a_log_with_a_nul_byte(self):
         # A NUL near the start (a truncated log's hole begins there) makes
