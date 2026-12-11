@@ -177,6 +177,7 @@ def client(load_main, fake_model, monkeypatch):
     # reserves against the accounts service too (api #41), so these tests
     # need a stand-in for it, same as the signed-in tests do.
     FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
     main = load_main()
     with TestClient(main.app, headers={"Authorization": "Bearer test-token"}) as c:
         c.main = main

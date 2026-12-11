@@ -30,6 +30,7 @@ def _beta_accounts(monkeypatch):
     from fake_accounts import FakeAccounts
 
     FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
 _THROTTLED = ProviderError(
     'POST generation -> 429 {"code":"Throttling.RateQuota","message":'

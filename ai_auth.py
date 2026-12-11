@@ -13,12 +13,14 @@ Replaces beta_auth.install on every AI service. A request carries
   exists (/usage/user, one primary-key read), so a deleted account is cut
   off at once there too (design 3.2, 6.1); or
 - the shared beta token (beta_auth), accepted while ACCEPT_BETA_TOKENS is on
-  (default) so TestFlight builds without sign-in keep working. A metered
-  route reserves and settles the same way, through /usage/reserve_beta: no
-  per-caller identity, so one daily cap per route covers every beta caller
-  together (api #41). beta_auth's rate limit still applies on top. Paths in
-  `beta_always` take it even with the flag off (/mood, until App Attest
-  lands: design 6.5).
+  (default) so TestFlight builds without sign-in keep working, under
+  beta_auth's rate limit. While METER_BETA_TOKENS is on (it is off unless
+  set), a metered route reserves and settles it the same way, through
+  /usage/reserve_beta: no per-caller identity, so one daily cap per route
+  covers every beta caller together (api #41). Off, a beta call never
+  reaches the accounts service: no reserve, no settle, no secret needed.
+  Paths in `beta_always` take it even with the flag off (/mood, until App
+  Attest lands: design 6.5).
 
 Fail closed: when the accounts service cannot be reached for a signed-in
 call (or its keys were never fetched), the answer is 503
@@ -39,9 +41,13 @@ is refused (409), since no result is stored (design 6.1). Without one, a
 fresh id is made here.
 
 Environment: ACCOUNTS_URL (default http://127.0.0.1:8007),
-ACCOUNTS_INTERNAL_SECRET (same value as the accounts service), and
-ACCEPT_BETA_TOKENS (1/0). Like BETA_TOKENS they live in the repo root .env,
-which beta_auth loads.
+ACCOUNTS_INTERNAL_SECRET (same value as the accounts service),
+ACCEPT_BETA_TOKENS (1/0, default 1) and METER_BETA_TOKENS (1/0, default 0).
+Like BETA_TOKENS they live in the repo root .env, which beta_auth loads.
+Turn METER_BETA_TOKENS on only once the accounts service answers on
+ACCOUNTS_URL with its database migrated, every AI service holds the
+secret, and the app shows a plan "beta" 429 as a daily limit, not the Plus
+paywall: before that, every metered beta call would answer 503.
 
 A request also carrying a valid X-Internal-Secret (ACCOUNTS_INTERNAL_SECRET)
 skips reserve/settle on a metered route: another AI service has already
@@ -118,6 +124,12 @@ def accounts_url() -> str:
 
 def accept_beta_tokens() -> bool:
     return (os.environ.get("ACCEPT_BETA_TOKENS") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def meter_beta_tokens() -> bool:
+    """Whether a beta-token call on a metered route reserves and settles
+    (api #41). Parsed like ACCEPT_BETA_TOKENS, but off when unset or empty."""
+    return (os.environ.get("METER_BETA_TOKENS") or "0").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _client() -> httpx.Client:
@@ -346,7 +358,8 @@ class Ticket:
 
 def take_ticket(request) -> Optional[Ticket]:
     """For a handler that settles later: the request's ticket, or None when
-    the route is not metered. The gate then settles only a non-2xx answer
+    the call is not metered (an unmetered route, or the beta token while
+    METER_BETA_TOKENS is off). The gate then settles only a non-2xx answer
     (failed) and leaves a 2xx to the handler."""
     ticket = getattr(request.state, "ai_ticket", None)
     if ticket is not None:
@@ -409,6 +422,11 @@ def install(
                 return _reject(401, "invalid_token", "the beta token is no longer accepted; sign in")
             if not beta_auth._limiter.allow(token):
                 return JSONResponse({"detail": "beta rate limit exceeded"}, status_code=429)
+
+            # Off (the default), every beta call goes straight to the
+            # handler, as before api #41: nothing here talks to accounts.
+            if not meter_beta_tokens():
+                return await call_next(request)
 
             spec = metered.get(path)
             if spec is None or request.method != "POST" or (spec.applies is not None and not spec.applies(request)):
@@ -474,8 +492,19 @@ def install(
     if jwt is None:
         print("[ai_auth] WARNING: PyJWT[crypto] is not installed -- signed-in calls will "
               "answer 503; run pip install -r requirements.txt")
+    beta_metered = meter_beta_tokens()
     if not os.environ.get("ACCOUNTS_INTERNAL_SECRET", "").strip():
-        print("[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call, "
-              "and every metered beta-token call, will answer 503")
+        if beta_metered:
+            print("[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call, "
+                  "and every metered beta-token call, will answer 503")
+        else:
+            print("[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call "
+                  "will answer 503")
     print("[ai_auth] gate active: user tokens via {}, beta tokens {}".format(
         accounts_url(), "accepted" if accept_beta_tokens() else "refused"))
+    if beta_metered:
+        print("[ai_auth] beta metering on (METER_BETA_TOKENS): metered routes reserve and settle "
+              "beta-token calls through {}/usage/reserve_beta".format(accounts_url()))
+    else:
+        print("[ai_auth] beta metering off (METER_BETA_TOKENS): beta-token calls never reach "
+              "the accounts service")

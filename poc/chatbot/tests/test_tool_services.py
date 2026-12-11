@@ -124,6 +124,7 @@ def svc(monkeypatch):
     monkeypatch.delenv("ACCEPT_BETA_TOKENS", raising=False)
     accounts = FakeAccounts()
     accounts.install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
     reached = []
     services = {TEXT_URL: TestClient(_text_service(reached)), IMAGE_URL: TestClient(_image_service(reached))}
@@ -236,6 +237,72 @@ def test_a_signed_in_writers_look_reaches_describe_and_is_metered(svc):
     assert accounts.rows[describe_request_id] == {"feature": "describe", "status": "ok", "beta": False}
 
 
+# -- METER_BETA_TOKENS off, the default (api #41) ---------------------------
+
+
+class _NoModel:
+    def __getattr__(self, name):
+        raise AssertionError("the model client was touched: " + name)
+
+
+def _beta_metering_off(monkeypatch, accounts, live_host):
+    """live_host: as on the live beta host today -- ACCOUNTS_INTERNAL_SECRET
+    empty and nothing answering on ACCOUNTS_URL."""
+    monkeypatch.delenv("METER_BETA_TOKENS", raising=False)
+    if live_host:
+        monkeypatch.delenv("ACCOUNTS_INTERNAL_SECRET")
+        accounts.reachable = False
+
+
+def _text_tools():
+    return [
+        _calls(_call("c1", "expand_text", {"text": "a note"})),
+        _calls(_call("c2", "polish_text", {"text": "a note"})),
+        _says("Done."),
+    ]
+
+
+@pytest.mark.parametrize("live_host", [False, True], ids=["accounts-up", "no-secret-accounts-down"])
+def test_beta_metering_off_a_turn_and_its_tool_calls_never_reach_accounts(svc, monkeypatch, live_host):
+    """The turn, and the text tools it forwards to the text service's
+    metered /expand and /polish, all served with no accounts call."""
+    chat, reached, accounts = svc
+    _beta_metering_off(monkeypatch, accounts, live_host)
+    body = chat(_text_tools(), BETA, notes=[])
+    assert [(r["path"], r["Authorization"]) for r in reached] == [
+        ("/expand", BETA["Authorization"]), ("/polish", BETA["Authorization"])]
+    assert json.loads(body["tool_trace"][0]["result_preview"]) == {"original": "a note", "expanded": "a note (done)"}
+    assert json.loads(body["tool_trace"][1]["result_preview"]) == {"original": "a note", "polished": "a note (done)"}
+    assert accounts.calls == [] and accounts.rows == {}
+
+
+@pytest.mark.parametrize("live_host", [False, True], ids=["accounts-up", "no-secret-accounts-down"])
+def test_beta_metering_off_a_canvas_look_never_reaches_accounts(svc, monkeypatch, live_host):
+    chat, reached, accounts = svc
+    _beta_metering_off(monkeypatch, accounts, live_host)
+    chat(_look_then_edit(), BETA, page=PAGE)
+    assert [r["path"] for r in reached] == ["/describe"]
+    assert accounts.calls == []
+
+
+def test_beta_metering_off_an_unknown_session_is_404_without_accounts(svc, monkeypatch):
+    """The deploy smoke's /chat: 404 before any model call, no reserve."""
+    _, _, accounts = svc
+    _beta_metering_off(monkeypatch, accounts, live_host=True)
+    monkeypatch.setattr(main, "client", _NoModel())
+    r = TestClient(main.app).post("/chat", json={"session_id": "0" * 32, "message": "smoke"}, headers=BETA)
+    assert r.status_code == 404 and r.json() == {"detail": "unknown session_id"}
+    assert accounts.calls == []
+
+
+def test_beta_metering_on_a_beta_turn_is_metered_and_its_tool_calls_too(svc, monkeypatch):
+    """The other side of the switch, as #41 has it: the turn reserves chat
+    and each text tool call reserves expand, all through reserve_beta."""
+    chat, reached, accounts = svc
+    assert chat(_text_tools(), BETA, notes=[])
+    assert accounts.beta_charged("chat") == 1 and accounts.beta_charged("expand") == 2
+
+
 @pytest.fixture
 def startup(monkeypatch):
     """main's app with its startup run (an entered TestClient runs the
@@ -248,6 +315,7 @@ def startup(monkeypatch):
     # /chat is metered (chat); the beta token now reserves against the
     # accounts service too (api #41).
     FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
     # Put the tool sets back after the test: the startup check replaces them.
     monkeypatch.setattr(main, "TOOL_SETS", getattr(main, "TOOL_SETS", None), raising=False)
     checked = []

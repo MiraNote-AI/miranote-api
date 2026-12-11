@@ -74,6 +74,7 @@ def client(fake_llm, monkeypatch):
     from fake_accounts import FakeAccounts
 
     FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
     main_path = Path(__file__).parent.parent / "main.py"
     spec = importlib.util.spec_from_file_location("text_clean_expand_main", main_path)

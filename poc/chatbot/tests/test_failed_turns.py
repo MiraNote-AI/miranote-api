@@ -75,6 +75,7 @@ def svc(monkeypatch):
     # /chat is metered (chat); the beta token now reserves against the
     # accounts service too (api #41).
     FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
     monkeypatch.setattr(main, "image_client", _Looks())
     # A store of this test's own: no session leaks into the next test.
     monkeypatch.setattr(main, "sessions", SessionStore(ttl_seconds=3600))

@@ -54,8 +54,8 @@ _IMAGES = ("image_generate", "image_edit")
 # A Sandbox entitlement (App Review, TestFlight: Plus for free) has its own,
 # lower caps on every feature so public testers cannot run up a real bill
 # (5.2). /mood here is a signed-in user's plan cap; a signed-out (beta
-# token) call is metered too, against the beta token's own daily cap
-# instead (api #41, budget.py).
+# token) call is metered too while METER_BETA_TOKENS is on, against the
+# beta token's own daily cap instead (api #41, budget.py).
 _FREE_CAPS = {
     "chat": Cap(5, DAY, ("chat",)),
     "expand": Cap(10, DAY, ("expand",)),
