@@ -219,6 +219,7 @@ def test_at_the_daily_cap_the_next_batch_is_429(client):
     r = post(client, user, event())
     assert r.status_code == 429, r.text
     assert r.json()["reason"] == "quota" and r.json()["feature"] == "taste_events"
+    assert r.json()["plan"] == "free"
     assert r.json()["limit"] == taste.TASTE_EVENTS_DAILY_CAP
     assert r.json()["resets_at"]
     assert stored(user) == taste.TASTE_EVENTS_DAILY_CAP

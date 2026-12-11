@@ -29,6 +29,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validato
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.dialects.postgresql import insert
 
+import quotas
 from auth import current_user
 from models import TasteEvent, User
 
@@ -138,7 +139,12 @@ async def post_events(body: EventBatch, request: Request, user_id: uuid.UUID = D
     can resend a batch whose answer it did not get. The share lock on the
     user's row orders this against PUT /me/preferences and DELETE /me: a
     batch either lands before the switch goes off or the account is marked
-    (and is deleted with the rest), or it sees that and stores nothing."""
+    (and is deleted with the rest), or it sees that and stores nothing.
+    FOR SHARE does not serialize two batches of the same user running the
+    cap check at once, so TASTE_EVENTS_DAILY_CAP is a soft bound (actual
+    usage can land a little past it, by up to roughly the connection
+    pool size times a batch) meant to guard against a runaway client, not
+    to count exactly."""
     # Inserted in event_id order: two sends of the same events in flight at
     # once then wait for each other's ids in the same order, never in a
     # circle (a deadlock, which Postgres ends by failing one of them).
@@ -168,11 +174,13 @@ async def post_events(body: EventBatch, request: Request, user_id: uuid.UUID = D
             )
         ).one()
         if count >= TASTE_EVENTS_DAILY_CAP:
+            plan, _ = await quotas.entitlement(conn, user_id, now)
             resets_at = oldest + TASTE_EVENTS_WINDOW if oldest is not None else None
             return JSONResponse(
                 {
                     "reason": "quota",
                     "feature": "taste_events",
+                    "plan": plan,
                     "limit": TASTE_EVENTS_DAILY_CAP,
                     "resets_at": resets_at.isoformat() if resets_at is not None else None,
                 },
