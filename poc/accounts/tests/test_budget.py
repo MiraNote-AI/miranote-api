@@ -144,6 +144,18 @@ def test_a_beta_reserve_counts_toward_the_daily_budget(start, monkeypatch):
     assert r.status_code == 503 and r.json()["reason"] == "service_paused"
 
 
+def test_a_tooling_reserve_counts_toward_the_daily_budget(start, monkeypatch):
+    """api #160: the internal tooling token reserves through
+    /usage/reserve_beta too, and the USD budget (independent of the daily
+    request caps) counts it like any other row."""
+    client = start(chat="0.001")
+    monkeypatch.setattr(ai_auth, "TRANSPORT", client._transport)
+    monkeypatch.setenv("ACCOUNTS_INTERNAL_SECRET", INTERNAL_SECRET)
+    assert ai_auth.reserve_beta("chat", uuid.uuid4(), "", "tooling").status_code == 200
+    r = ai_auth.reserve_beta("chat", uuid.uuid4(), "", "tooling")
+    assert r.status_code == 503 and r.json()["reason"] == "service_paused"
+
+
 def test_a_tripped_budget_logs_once(start, monkeypatch):
     logged = []
     monkeypatch.setattr(budget.log, "warning", lambda msg, extra: logged.append((msg, extra)))
@@ -185,6 +197,17 @@ def test_startup_logs_the_beta_caps_in_force(start, monkeypatch):
     assert caps and caps[0]["chat"] == 7
 
 
+def test_startup_logs_the_tooling_caps_in_force(start, monkeypatch):
+    """api #160: the internal tooling token gets its own daily caps, logged
+    separately from the beta caps."""
+    logged = []
+    monkeypatch.setattr(main.log, "info", lambda msg, extra=None: logged.append((msg, extra)))
+    monkeypatch.setenv("TOOLING_DAILY_CAP_CHAT", "7")
+    start()
+    caps = [extra["tooling_caps"] for msg, extra in logged if msg == "tooling daily caps"]
+    assert caps and caps[0]["chat"] == 7
+
+
 def test_an_empty_budget_is_unset(monkeypatch):
     monkeypatch.setenv("ACCOUNTS_DAILY_BUDGET_USD_CHAT", " ")
     monkeypatch.setenv("ACCOUNTS_DAILY_BUDGET_USD", "20")
@@ -214,6 +237,31 @@ def test_a_malformed_beta_cap_stops_startup(monkeypatch, name, value):
     monkeypatch.setenv(name, value)
     with pytest.raises(RuntimeError, match=name):
         budget.beta_caps_from_env()
+
+
+def test_tooling_caps_default_when_unset(monkeypatch):
+    for name in [n for n in os.environ if n.startswith(budget.TOOLING_CAP_ENV_PREFIX)]:
+        monkeypatch.delenv(name)
+    assert budget.tooling_caps_from_env() == budget._DEFAULT_TOOLING_CAPS
+
+
+def test_tooling_cap_override_and_zero(monkeypatch):
+    monkeypatch.setenv("TOOLING_DAILY_CAP_CHAT", "7")
+    monkeypatch.setenv("TOOLING_DAILY_CAP_MOOD", "0")
+    caps = budget.tooling_caps_from_env()
+    assert caps["chat"] == 7 and caps["mood"] == 0
+    assert caps["expand"] == budget._DEFAULT_TOOLING_CAPS["expand"]
+
+
+@pytest.mark.parametrize("name, value", [
+    ("TOOLING_DAILY_CAP_CHAT", "five"),
+    ("TOOLING_DAILY_CAP_CHAT", "-1"),
+    ("TOOLING_DAILY_CAP_CHAT", "1.5"),
+])
+def test_a_malformed_tooling_cap_stops_startup(monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(RuntimeError, match=name):
+        budget.tooling_caps_from_env()
 
 
 def test_cli_prints_todays_spend(clean_db, monkeypatch, capsys):

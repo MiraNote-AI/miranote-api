@@ -23,7 +23,16 @@ Replaces beta_auth.install on every AI service. A request carries
   covers every beta caller together (api #41). Off, a beta call never
   reaches the accounts service: no reserve, no settle, no secret needed.
   Paths in `beta_always` take it even with the flag off (/mood, until App
-  Attest lands: design 6.5).
+  Attest lands: design 6.5); or
+- the internal tooling token (beta_auth.TOOLING_TOKENS, api #160): for
+  scripts and benchmarks that call the deployed service directly instead of
+  through a build, e.g. the STT eval scripts under poc/stt-funasr. Always
+  accepted, independent of ACCEPT_BETA_TOKENS, and metered under the same
+  METER_BETA_TOKENS switch as the beta token: off, straight to the handler,
+  same as a beta call; on, reserved and settled through the same
+  /usage/reserve_beta call as the beta token but tagged account="tooling":
+  its own daily cap, counted and excluded from the beta pool, so a bulk
+  eval run never spends a tester's daily cap or shows up in tester metrics.
 
 Fail closed: when the accounts service cannot be reached for a signed-in
 call (or its keys were never fetched), the answer is 503
@@ -280,12 +289,12 @@ def reserve(user_id: uuid.UUID, feature: str, request_id: uuid.UUID, model: str)
     return response
 
 
-def reserve_beta(feature: str, request_id: uuid.UUID, model: str) -> httpx.Response:
-    """Like reserve(), for the shared beta token (api #41): no user_id, a
-    429 quota means the route's daily beta cap, not a plan's. The accounts
-    service's answer: 200 reserved, 409 duplicate or conflicting
-    request_id, 429 quota, 503 service_paused. Raises AccountsUnavailable
-    for anything else."""
+def reserve_beta(feature: str, request_id: uuid.UUID, model: str, account: str = "beta") -> httpx.Response:
+    """Like reserve(), for the shared beta token or the tooling token
+    (api #41, api #160): no user_id, a 429 quota means the route's daily
+    cap for `account`, not a plan's. The accounts service's answer: 200
+    reserved, 409 duplicate or conflicting request_id, 429 quota, 503
+    service_paused. Raises AccountsUnavailable for anything else."""
     try:
         with _client() as client:
             response = client.post(
@@ -296,6 +305,7 @@ def reserve_beta(feature: str, request_id: uuid.UUID, model: str) -> httpx.Respo
                     "request_id": str(request_id),
                     "model": model,
                     "cost_usd": COST_USD[feature],
+                    "account": account,
                 },
             )
     except httpx.HTTPError as exc:
@@ -473,6 +483,35 @@ def install(
         if token is None:
             return _reject(401, "missing_token", "missing access token", **{"WWW-Authenticate": "Bearer"})
 
+        if token in beta_auth.tooling_tokens():
+            # Internal only, never shipped in a build: always accepted,
+            # independent of ACCEPT_BETA_TOKENS. Metered under the same
+            # switch as the beta token (METER_BETA_TOKENS): off, straight
+            # to the handler; on, reserved and settled under its own daily
+            # cap (api #160).
+            if not beta_auth._limiter.allow(token):
+                return JSONResponse({"detail": "beta rate limit exceeded"}, status_code=429)
+
+            if not meter_beta_tokens():
+                return await call_next(request)
+
+            spec = metered.get(path)
+            if spec is None or request.method != "POST" or (spec.applies is not None and not spec.applies(request)):
+                return await call_next(request)
+
+            if _is_internal_call(request):
+                return await call_next(request)
+
+            request_id = _request_id(request.headers.get("X-Request-ID"))
+            try:
+                answer = await asyncio.to_thread(reserve_beta, spec.feature, request_id, spec.model, "tooling")
+            except AccountsUnavailable as exc:
+                log.warning("tooling reserve unavailable: %s", exc)
+                return _reject(503, "accounts_unavailable", "sign-in service unavailable, try again shortly")
+            if answer.status_code in (409, 429, 503):
+                return JSONResponse(answer.json(), status_code=answer.status_code)
+            return await _serve_metered(request, call_next, request_id, spec.feature)
+
         if token in beta_auth.beta_tokens():
             if not (accept_beta_tokens() or path in beta_always):
                 return _reject(401, "invalid_token", "the beta token is no longer accepted; sign in")
@@ -552,7 +591,7 @@ def install(
     if not os.environ.get("ACCOUNTS_INTERNAL_SECRET", "").strip():
         if beta_metered:
             print("[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call, "
-                  "and every metered beta-token call, will answer 503")
+                  "and every metered beta-token or tooling-token call, will answer 503")
         else:
             print("[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call "
                   "will answer 503")
@@ -560,7 +599,13 @@ def install(
         accounts_url(), "accepted" if accept_beta_tokens() else "refused"))
     if beta_metered:
         print("[ai_auth] beta metering on (METER_BETA_TOKENS): metered routes reserve and settle "
-              "beta-token calls through {}/usage/reserve_beta".format(accounts_url()))
+              "beta-token and tooling-token calls through {}/usage/reserve_beta".format(accounts_url()))
     else:
-        print("[ai_auth] beta metering off (METER_BETA_TOKENS): beta-token calls never reach "
-              "the accounts service")
+        print("[ai_auth] beta metering off (METER_BETA_TOKENS): beta-token and tooling-token "
+              "calls never reach the accounts service")
+    tooling_token_count = len(beta_auth.tooling_tokens())
+    if tooling_token_count:
+        print("[ai_auth] tooling gate active, {} token(s) configured".format(tooling_token_count))
+    else:
+        print("[ai_auth] tooling gate: no TOOLING_TOKENS configured -- tooling-token calls are "
+              "never accepted")

@@ -229,7 +229,7 @@ here:
 | route | caller | body | answer |
 |---|---|---|---|
 | `POST /usage/reserve` | AI services | `{"user_id", "feature", "request_id", "units"?, "model"?, "cost_usd"?}` | 200; 401 `unknown_user`; 409 `duplicate_request` / `request_id_conflict`; 429 `quota`; 503 `service_paused` |
-| `POST /usage/reserve_beta` | AI services, for the shared beta token | `{"feature", "request_id", "units"?, "model"?, "cost_usd"?}` | 200 `{"request_id", "plan": "beta"}`; 409 `duplicate_request` / `request_id_conflict`; 429 `quota` (the route's daily beta cap); 503 `service_paused` |
+| `POST /usage/reserve_beta` | AI services, for the shared beta token or the internal tooling token | `{"feature", "request_id", "units"?, "model"?, "cost_usd"?, "account"?: "beta" \| "tooling"}` | 200 `{"request_id", "plan": "beta" \| "tooling"}`; 409 `duplicate_request` / `request_id_conflict`; 429 `quota` (the route's daily cap for that account); 503 `service_paused` |
 | `POST /usage/settle` | AI services | `{"request_id", "status": "ok" \| "failed", "cost_usd"}` | `{"status"}`; 404 `unknown_request` |
 | `POST /usage/user` | AI services, on every signed-in call that does not reserve | `{"user_id"}` | `{"user_id"}`; 401 `unknown_user` (deleted or never existed) |
 | `GET /me/usage` | app, `Authorization: Bearer <access>` | | `{"plan", "environment", "features": {feature: {"limit", "used", "remaining", "window", "resets_at"}}}` |
@@ -322,6 +322,38 @@ user cap: `ok` rows and `pending` rows younger than `PENDING_COUNTS_FOR`,
 for today (UTC); resets at the next UTC midnight. This cap is independent
 of the USD kill switch above -- a route can be beta-capped, cost-budgeted,
 both, or neither.
+
+### Tooling daily caps
+
+Api #160, in `budget.py`. A second bearer token (`TOOLING_TOKENS` in the
+repo root `.env`, next to `BETA_TOKENS`) for scripts and benchmarks that
+call the deployed service directly -- the STT eval scripts under
+`poc/stt-funasr`, and any other script that calls `/transcribe` or another
+AI route over the network, must use it instead of the shared beta token
+(api #158: a bulk eval run against the beta token would exhaust its daily
+cap for every tester, and pollute tester usage metrics). An eval script
+reads its token from `MIRANOTE_TOOLING_TOKEN` and fails loudly if it is
+unset; it must never fall back to a beta token.
+
+Metered under the same `METER_BETA_TOKENS` switch as the beta token: off
+(the default), a tooling call goes straight to the handler like a beta
+call does -- no accounts service needed, since many hosts (beta included,
+as of api #160) do not have one running yet. On, it reserves and settles
+on a metered route through the same `/usage/reserve_beta` call as the beta
+token but with `"account": "tooling"`. Its rows are tagged
+`device_key_id='tooling'` (instead of `'beta'`), so once metering is on
+they are counted and capped separately from the beta pool and excluded
+from tester metrics by filtering that column.
+
+Set per feature in `poc/accounts/.env`, as a whole number of requests/day;
+unset keeps the default in `budget.py` (`_DEFAULT_TOOLING_CAPS`):
+
+| variable | caps |
+|---|---|
+| `TOOLING_DAILY_CAP_CHAT`, `_EXPAND`, `_IMAGE_GENERATE`, `_IMAGE_EDIT`, `_PHOTO_PUSH`, `_MOOD`, `_DESCRIBE`, `_COLLECTIONS_ROUND`, `_TRANSCRIBE` | one feature's daily request cap |
+
+A malformed value stops the service at startup, and the `tooling daily
+caps` line logged at startup lists the caps in force.
 
 ### Internal routes stay off the tunnel
 

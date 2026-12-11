@@ -190,7 +190,7 @@ def test_a_writers_tool_calls_do_not_draw_from_the_expand_bucket(svc):
     ], headers, notes=[])
     assert [r["path"] for r in reached] == ["/clean", "/expand", "/polish"]
     accounts.wait_for_settle("chat")
-    assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok", "beta": False}
+    assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok", "account": None}
     assert accounts.statuses("expand") == []
 
 
@@ -238,8 +238,8 @@ def test_a_signed_in_writers_look_reaches_describe_and_is_metered(svc):
     # chat unit and the look's describe unit are each their own row.
     accounts.wait_for_settle("chat")
     accounts.wait_for_settle("describe")
-    assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok", "beta": False}
-    assert accounts.rows[describe_request_id] == {"feature": "describe", "status": "ok", "beta": False}
+    assert accounts.rows[headers["X-Request-ID"]] == {"feature": "chat", "status": "ok", "account": None}
+    assert accounts.rows[describe_request_id] == {"feature": "describe", "status": "ok", "account": None}
 
 
 # -- METER_BETA_TOKENS off, the default (api #41) ---------------------------
