@@ -41,6 +41,7 @@ def _beta_accounts(monkeypatch):
     from fake_accounts import FakeAccounts
 
     FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
 # Shaped like the real thing: http_client raises with the method, the tail of
 # the URL, the status and the body, so a marker is a substring of a longer line

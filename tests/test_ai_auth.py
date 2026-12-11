@@ -72,6 +72,9 @@ def fake(monkeypatch):
     fake.install(monkeypatch)
     monkeypatch.setenv("BETA_TOKENS", "beta-token")
     monkeypatch.delenv("ACCEPT_BETA_TOKENS", raising=False)
+    # The metered beta path (api #41). It is off by default; the tests of
+    # that default unset it (test_beta_metering_off_*).
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")
     beta_auth._limiter._hits.clear()
     return fake
 
@@ -263,12 +266,112 @@ def test_beta_always_path_keeps_the_beta_token_with_the_flag_off(client, fake, m
     assert fake.statuses("mood") == ["ok", "ok"]
 
 
-def test_without_pyjwt_the_gate_loads_and_the_beta_token_still_works():
+# -- METER_BETA_TOKENS off (the default): the beta token as before api #41 --
+
+OFF_VALUES = [None, "", "0", "false", "no", "off", " OFF ", "False"]
+
+
+@pytest.mark.parametrize("value", OFF_VALUES, ids=lambda v: "unset" if v is None else repr(v))
+@pytest.mark.parametrize("path", ["/expand", "/later", "/mood"])
+def test_beta_metering_off_never_calls_accounts(client, fake, monkeypatch, value, path):
+    """Unset, empty or false: a beta call on a metered route goes straight
+    to its handler -- no reserve, no settle, no ticket, no accounts call."""
+    if value is None:
+        monkeypatch.delenv("METER_BETA_TOKENS")
+    else:
+        monkeypatch.setenv("METER_BETA_TOKENS", value)
+    r = client.post(path, headers=dict(BETA, **{"X-Request-ID": str(uuid.uuid4())}))
+    assert r.status_code == 200
+    assert fake.calls == [] and fake.rows == {} and fake.settles == []
+    if path == "/later":
+        assert client.app.state.ticket is None
+
+
+@pytest.mark.parametrize("value", ["1", "true", "yes", "on", " TRUE "])
+def test_beta_metering_on_values_meter_the_beta_token(client, fake, monkeypatch, value):
+    monkeypatch.setenv("METER_BETA_TOKENS", value)
+    assert client.post("/expand", headers=BETA).status_code == 200
+    assert fake.beta_charged("expand") == 1
+    assert fake.calls == ["/usage/reserve_beta", "/usage/settle"]
+
+
+def test_beta_metering_off_needs_no_secret_and_no_accounts_service(client, fake, monkeypatch):
+    """The live beta host today: ACCOUNTS_INTERNAL_SECRET empty and nothing
+    on ACCOUNTS_URL. Every beta call answers as its handler does, errors
+    included, and nothing reads the secret or calls accounts."""
+    monkeypatch.delenv("METER_BETA_TOKENS")
+    monkeypatch.delenv("ACCOUNTS_INTERNAL_SECRET")
+    fake.reachable = False
+    touched = []
+    for name in ("_internal_headers", "reserve_beta", "settle"):
+        monkeypatch.setattr(ai_auth, name, lambda *a, _name=name, **kw: touched.append(_name))
+    assert client.post("/expand", headers=BETA).status_code == 200
+    assert client.post("/expand", params={"fail": True}, headers=BETA).status_code == 502
+    assert client.post("/expand", params={"crash": True}, headers=BETA).status_code == 500
+    assert client.post("/later", headers=BETA).status_code == 200
+    monkeypatch.setenv("ACCEPT_BETA_TOKENS", "0")
+    assert client.post("/mood", headers=BETA).status_code == 200
+    assert touched == [] and fake.calls == []
+    # A signed-in call still fails closed, as on dev.
+    r = client.post("/expand", headers=fake.headers())
+    assert r.status_code == 503 and r.json()["reason"] == "accounts_unavailable"
+
+
+@pytest.mark.parametrize("meter", [None, "1"], ids=["beta-metering-off", "beta-metering-on"])
+def test_signed_in_calls_do_not_depend_on_the_beta_switch(client, fake, monkeypatch, meter):
+    if meter is None:
+        monkeypatch.delenv("METER_BETA_TOKENS")
+    else:
+        monkeypatch.setenv("METER_BETA_TOKENS", meter)
+    assert client.post("/expand", headers=fake.headers()).status_code == 200
+    assert client.post("/free", headers=fake.headers()).status_code == 200
+    assert fake.statuses("expand") == ["ok"] and fake.beta_charged("expand") == 0
+    assert fake.calls == ["/.well-known/jwks.json", "/usage/reserve", "/usage/settle", "/usage/user"]
+
+
+@pytest.mark.parametrize(
+    "meter, secret, lines",
+    [
+        (None, None, [
+            "[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call will answer 503",
+            "[ai_auth] beta metering off (METER_BETA_TOKENS): beta-token calls never reach the accounts service",
+        ]),
+        ("1", None, [
+            "[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call, "
+            "and every metered beta-token call, will answer 503",
+            "[ai_auth] beta metering on (METER_BETA_TOKENS): metered routes reserve and settle "
+            "beta-token calls through http://127.0.0.1:8007/usage/reserve_beta",
+        ]),
+        ("1", "s", [
+            "[ai_auth] beta metering on (METER_BETA_TOKENS): metered routes reserve and settle "
+            "beta-token calls through http://127.0.0.1:8007/usage/reserve_beta",
+        ]),
+    ],
+    ids=["off-no-secret", "on-no-secret", "on-with-secret"],
+)
+def test_startup_log_says_whether_beta_metering_is_on(monkeypatch, capsys, meter, secret, lines):
+    for name, value in (("METER_BETA_TOKENS", meter), ("ACCOUNTS_INTERNAL_SECRET", secret), ("ACCOUNTS_URL", None)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    ai_auth.install(FastAPI())
+    logged = [line for line in capsys.readouterr().out.splitlines() if "gate active" not in line]
+    assert logged == lines
+
+
+@pytest.mark.parametrize(
+    "meter, beta_metered",
+    [("1", ["503", "accounts_unavailable"]), (None, ["200", "-"])],
+    ids=["beta-metering-on", "beta-metering-off"],
+)
+def test_without_pyjwt_the_gate_loads_and_the_beta_token_still_works(meter, beta_metered):
     """The beta Mac's service venvs have no PyJWT until someone runs
     `pip install -r requirements.txt` after pulling. Every service imports
     ai_auth at load, so a missing PyJWT must not take the beta token down
     with it on an unmetered route; a signed-in call, or a metered beta call
-    that cannot reach accounts, then fails closed the same way."""
+    that cannot reach accounts, then fails closed the same way. With beta
+    metering off (the default) a metered beta call is served, as before."""
     script = textwrap.dedent(
         """
         import sys
@@ -295,16 +398,21 @@ def test_without_pyjwt_the_gate_loads_and_the_beta_token_still_works():
         user = client.post("/expand", headers={"Authorization": "Bearer eyJhbGciOiJFUzI1NiIsImtpZCI6ImsifQ.e30.c2ln"})
         print(
             beta_unmetered.status_code,
-            beta_metered.status_code, beta_metered.json()["reason"],
+            beta_metered.status_code, beta_metered.json().get("reason", "-"),
             user.status_code, user.json()["reason"],
         )
         """
     )
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ, PYTHONPATH=str(root), BETA_TOKENS="beta-token")
+    # No secret: nothing in the child can reach a real accounts service.
+    env.pop("ACCOUNTS_INTERNAL_SECRET", None)
+    env.pop("METER_BETA_TOKENS", None)
+    if meter is not None:
+        env["METER_BETA_TOKENS"] = meter
     run = subprocess.run([sys.executable, "-c", script], cwd=str(root), env=env, capture_output=True, text=True, timeout=120)
     assert run.returncode == 0, run.stderr[-2000:]
-    assert run.stdout.split()[-5:] == ["200", "503", "accounts_unavailable", "503", "accounts_unavailable"]
+    assert run.stdout.split()[-5:] == ["200"] + beta_metered + ["503", "accounts_unavailable"]
 
 
 def test_a_failed_jwks_refresh_is_not_retried_on_every_request(fake, monkeypatch):

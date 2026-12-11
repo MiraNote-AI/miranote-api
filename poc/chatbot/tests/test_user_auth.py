@@ -43,6 +43,7 @@ def svc(monkeypatch):
     monkeypatch.setattr(main, "run_turn", turn)
     accounts = FakeAccounts(caps={"chat": 1})
     accounts.install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
     return TestClient(main.app), turn, accounts
 
 

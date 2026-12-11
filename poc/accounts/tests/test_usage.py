@@ -451,6 +451,7 @@ def test_settle_records_cost_for_a_beta_row(client):
 
 def test_ai_gate_meters_the_beta_token_against_the_real_ledger(client, ai_client, monkeypatch):
     monkeypatch.setenv("BETA_TOKENS", "beta-token")
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # off by default
     main.app.state.beta_caps["expand"] = 2
     headers = {"Authorization": "Bearer beta-token"}
     for _ in range(2):
@@ -459,6 +460,17 @@ def test_ai_gate_meters_the_beta_token_against_the_real_ledger(client, ai_client
     assert r.status_code == 429
     assert r.json()["reason"] == "quota" and r.json()["plan"] == "beta" and r.json()["feature"] == "expand"
     assert [row.status for row in beta_ledger("expand")] == ["ok", "ok"]
+
+
+def test_ai_gate_with_beta_metering_off_leaves_the_real_ledger_alone(client, ai_client, monkeypatch):
+    """METER_BETA_TOKENS unset (the default): beta calls past the cap are
+    all served, and no beta row is written."""
+    monkeypatch.setenv("BETA_TOKENS", "beta-token")
+    monkeypatch.delenv("METER_BETA_TOKENS", raising=False)
+    main.app.state.beta_caps["expand"] = 1
+    for _ in range(3):
+        assert ai_client.post("/expand", headers={"Authorization": "Bearer beta-token"}).status_code == 200
+    assert beta_ledger("expand") == []
 
 
 # --- entitlement ---------------------------------------------------------------

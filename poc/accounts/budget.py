@@ -24,9 +24,11 @@ pauses the feature at once.
   users at the same moment can still each see the spend before the others'
   rows commit (the lock is per user), and overshoot by those calls: at
   most one per database connection (15 with SQLAlchemy's default pool).
-- The shared beta token reserves too, through /usage/reserve_beta, with
-  rows tagged device_key_id='beta' instead of a user_id; this budget counts
-  them the same as any other row (api #41).
+- While the AI services run with METER_BETA_TOKENS on, the shared beta
+  token reserves too, through /usage/reserve_beta, with rows tagged
+  device_key_id='beta' instead of a user_id; this budget counts them the
+  same as any other row (api #41). Off (their default), beta calls never
+  reach this service.
 
     .venv/bin/python budget.py      today's spend per feature, with budgets
 

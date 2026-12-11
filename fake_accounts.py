@@ -8,6 +8,7 @@ poc/accounts/tests/test_usage.py, including through ai_auth itself.
     fake = FakeAccounts(caps={"expand": 1}, beta_caps={"expand": 1})
     fake.install(monkeypatch)          # ai_auth talks to the fake
     headers = fake.headers()           # Authorization + X-Request-ID
+    fake.calls                         # every path ai_auth asked for
 """
 
 from __future__ import annotations
@@ -40,6 +41,9 @@ class FakeAccounts:
         self.reachable = True
         self.rows: Dict[str, dict] = {}  # request_id -> {feature, status, beta}
         self.settles: List[dict] = []
+        # Every request ai_auth sent here, by path, in order -- answered or
+        # not (reachable False still logs the attempt).
+        self.calls: List[str] = []
 
     # -- what the app holds -------------------------------------------------
 
@@ -78,6 +82,7 @@ class FakeAccounts:
         monkeypatch.setattr(ai_auth, "JWKS", ai_auth._Jwks())
 
     def handle(self, request: httpx.Request) -> httpx.Response:
+        self.calls.append(request.url.path)
         if not self.reachable:
             raise httpx.ConnectError("accounts down", request=request)
         if request.url.path == "/.well-known/jwks.json":

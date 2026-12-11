@@ -12,7 +12,8 @@ Step 6: account deletion (DELETE /me in auth.py) and the purge and
 retention jobs (purge.py), run here a minute after start, then every
 hour. Step 8: taste events and their switch (taste.py), off unless
 TASTE_EVENTS_ENABLED=1. api #41: the shared beta token reserves and is
-daily-capped too (/usage/reserve_beta, caps in budget.py).
+daily-capped too (/usage/reserve_beta, caps in budget.py) while the AI
+services run with METER_BETA_TOKENS on.
 
     GET /health -> {"status", "db"}; 503 when the database does not answer
     /auth/*, /.well-known/jwks.json, /me, DELETE /me -> see auth.py

@@ -273,14 +273,19 @@ budgets.
 Gaps: reserves of different users at the same moment can each see the
 spend before the others' rows commit (the lock is per user), so a budget
 can be overshot by those calls: at most one per database connection (15
-with SQLAlchemy's default pool). The shared beta token reserves too
+with SQLAlchemy's default pool). While the AI services run with
+`METER_BETA_TOKENS=1`, the shared beta token reserves too
 (`/usage/reserve_beta`, below), with rows tagged `device_key_id='beta'`
 instead of a `user_id`, so its spend counts here the same as anyone
-else's (api #41).
+else's (api #41). Off (the default), beta calls never reach this service:
+they are neither counted nor paused, and only beta_auth's rate limit bounds
+them.
 
 ### Beta daily caps
 
-Api #41, in `budget.py`. The shared beta token has no per-caller identity
+Api #41, in `budget.py`. Only in force while the AI services run with
+`METER_BETA_TOKENS=1` (repo root `.env`; off by default, see step 6 of the
+deploy below). The shared beta token has no per-caller identity
 (every TestFlight build carries the same token), so instead of a plan's
 rolling cap it gets one flat daily request cap per route, shared by every
 beta caller together. `/usage/reserve_beta` answers 429 over the cap, in
@@ -459,6 +464,25 @@ to the repo checkout):
    `cloudflared tunnel route dns <tunnel name> beta-accounts.miranote.app`.
 5. Restart the tunnel and check
    `https://beta-accounts.miranote.app/health` -> `{"status": "ok", "db": "ok"}`.
+6. Beta-token metering (api #41) stays off until this step:
+   `METER_BETA_TOKENS` is unset in the repo root `.env`, and every AI
+   service logs `[ai_auth] beta metering off` at start. Turn it on only when
+   both of these hold; until then a metered beta call would answer 503
+   (accounts unreachable or no secret), or a tester at a cap would see the
+   Plus paywall:
+   - The accounts service is live: database migrated to head
+     (`alembic upgrade head`), `curl -s 127.0.0.1:8007/health` answers
+     `{"status": "ok", "db": "ok"}`, and the repo root `.env` holds the same
+     `ACCOUNTS_INTERNAL_SECRET` as `poc/accounts/.env`, so no AI service
+     logs `ACCOUNTS_INTERNAL_SECRET is empty` at start.
+   - The iOS build testers run answers a 429 whose body has
+     `"plan": "beta"` as a shared daily limit, not with the Plus paywall.
+
+   Then set `METER_BETA_TOKENS=1` in the repo root `.env` and restart the
+   five AI services (text, image, chat, voice, collections). Each logs
+   `[ai_auth] beta metering on` at start. To turn it off again, remove the
+   line (or set it to 0) and restart them; nothing in the database needs
+   undoing.
 
 ## Tests
 
