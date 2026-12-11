@@ -73,6 +73,7 @@ def fake(monkeypatch):
     fake = FakeAccounts(caps={"expand": 2})
     fake.install(monkeypatch)
     monkeypatch.setenv("BETA_TOKENS", "beta-token")
+    monkeypatch.setenv("TOOLING_TOKENS", "tooling-token")
     monkeypatch.delenv("ACCEPT_BETA_TOKENS", raising=False)
     # The metered beta path (api #41). It is off by default; the tests of
     # that default unset it (test_beta_metering_off_*).
@@ -95,6 +96,7 @@ def client(fake):
 
 
 BETA = {"Authorization": "Bearer beta-token"}
+TOOLING = {"Authorization": "Bearer tooling-token"}
 
 
 def test_health_needs_nothing(client):
@@ -364,6 +366,76 @@ def test_beta_metering_on_values_meter_the_beta_token(client, fake, monkeypatch,
     assert fake.calls == ["/usage/reserve_beta", "/usage/settle"]
 
 
+# -- the internal tooling token (api #160): own pool, follows METER_BETA_TOKENS --
+
+
+def test_tooling_token_on_a_metered_route_is_metered_and_settled_ok(client, fake):
+    """api #160: the internal tooling token reserves and settles through
+    /usage/reserve_beta too, tagged account="tooling" so its usage rows
+    are excluded from the beta pool."""
+    assert client.post("/expand", headers=dict(TOOLING, **{"X-Request-ID": str(uuid.uuid4())})).status_code == 200
+    assert fake.statuses("expand") == ["ok"]
+    assert fake.tooling_charged("expand") == 1
+    assert fake.beta_charged("expand") == 0
+
+
+def test_tooling_token_over_its_daily_cap_is_429(client, fake):
+    fake.tooling_caps["expand"] = 1
+    headers = {"Authorization": "Bearer tooling-token", "X-Request-ID": str(uuid.uuid4())}
+    assert client.post("/expand", headers=headers).status_code == 200
+    r = client.post("/expand", headers={"Authorization": "Bearer tooling-token", "X-Request-ID": str(uuid.uuid4())})
+    assert r.status_code == 429
+    assert r.json()["reason"] == "quota" and r.json()["plan"] == "tooling" and r.json()["feature"] == "expand"
+    # The beta pool keeps its own cap, unaffected by the tooling bucket.
+    assert client.post("/expand", headers=dict(BETA, **{"X-Request-ID": str(uuid.uuid4())})).status_code == 200
+
+
+def test_tooling_token_retried_request_id_is_409(client, fake):
+    headers = {"Authorization": "Bearer tooling-token", "X-Request-ID": str(uuid.uuid4())}
+    assert client.post("/expand", headers=headers).status_code == 200
+    r = client.post("/expand", headers=headers)
+    assert r.status_code == 409 and r.json()["reason"] == "duplicate_request"
+
+
+def test_tooling_token_on_an_unmetered_route_is_not_reserved(client, fake):
+    assert client.post("/free", headers=TOOLING).status_code == 200
+    assert fake.rows == {}
+
+
+def test_tooling_token_ignores_the_accept_beta_tokens_flag(client, fake, monkeypatch):
+    """ACCEPT_BETA_TOKENS governs the shared TestFlight token, not the
+    internal tooling token."""
+    monkeypatch.setenv("ACCEPT_BETA_TOKENS", "0")
+    headers = dict(TOOLING, **{"X-Request-ID": str(uuid.uuid4())})
+    assert client.post("/expand", headers=headers).status_code == 200
+    assert fake.tooling_charged("expand") == 1
+
+
+@pytest.mark.parametrize("value", OFF_VALUES, ids=lambda v: "unset" if v is None else repr(v))
+def test_tooling_token_is_unmetered_with_beta_metering_off(client, fake, monkeypatch, value):
+    """The tooling token follows the same METER_BETA_TOKENS switch as the
+    beta token (api #160): off, it goes straight to the handler like a
+    beta call does -- no reserve, no settle, no accounts call needed, since
+    a host can run the tooling token before it has an accounts service at
+    all (test_beta_metering_off_never_calls_accounts)."""
+    if value is None:
+        monkeypatch.delenv("METER_BETA_TOKENS")
+    else:
+        monkeypatch.setenv("METER_BETA_TOKENS", value)
+    headers = dict(TOOLING, **{"X-Request-ID": str(uuid.uuid4())})
+    assert client.post("/expand", headers=headers).status_code == 200
+    assert fake.rows == {} and fake.calls == []
+
+
+@pytest.mark.parametrize("value", ["1", "true", "yes", "on", " TRUE "])
+def test_tooling_token_is_metered_with_beta_metering_on(client, fake, monkeypatch, value):
+    monkeypatch.setenv("METER_BETA_TOKENS", value)
+    headers = dict(TOOLING, **{"X-Request-ID": str(uuid.uuid4())})
+    assert client.post("/expand", headers=headers).status_code == 200
+    assert fake.tooling_charged("expand") == 1
+    assert fake.calls == ["/usage/reserve_beta", "/usage/settle"]
+
+
 def test_beta_metering_off_needs_no_secret_and_no_accounts_service(client, fake, monkeypatch):
     """The live beta host today: ACCOUNTS_INTERNAL_SECRET empty and nothing
     on ACCOUNTS_URL. Every beta call answers as its handler does, errors
@@ -402,18 +474,23 @@ def test_signed_in_calls_do_not_depend_on_the_beta_switch(client, fake, monkeypa
     "meter, secret, lines",
     [
         (None, None, [
-            "[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call will answer 503",
-            "[ai_auth] beta metering off (METER_BETA_TOKENS): beta-token calls never reach the accounts service",
+            "[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call "
+            "will answer 503",
+            "[ai_auth] beta metering off (METER_BETA_TOKENS): beta-token and tooling-token "
+            "calls never reach the accounts service",
+            "[ai_auth] tooling gate: no TOOLING_TOKENS configured -- tooling-token calls are never accepted",
         ]),
         ("1", None, [
             "[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call, "
-            "and every metered beta-token call, will answer 503",
+            "and every metered beta-token or tooling-token call, will answer 503",
             "[ai_auth] beta metering on (METER_BETA_TOKENS): metered routes reserve and settle "
-            "beta-token calls through http://127.0.0.1:8007/usage/reserve_beta",
+            "beta-token and tooling-token calls through http://127.0.0.1:8007/usage/reserve_beta",
+            "[ai_auth] tooling gate: no TOOLING_TOKENS configured -- tooling-token calls are never accepted",
         ]),
         ("1", "s", [
             "[ai_auth] beta metering on (METER_BETA_TOKENS): metered routes reserve and settle "
-            "beta-token calls through http://127.0.0.1:8007/usage/reserve_beta",
+            "beta-token and tooling-token calls through http://127.0.0.1:8007/usage/reserve_beta",
+            "[ai_auth] tooling gate: no TOOLING_TOKENS configured -- tooling-token calls are never accepted",
         ]),
     ],
     ids=["off-no-secret", "on-no-secret", "on-with-secret"],
@@ -424,9 +501,20 @@ def test_startup_log_says_whether_beta_metering_is_on(monkeypatch, capsys, meter
             monkeypatch.delenv(name, raising=False)
         else:
             monkeypatch.setenv(name, value)
+    monkeypatch.delenv("TOOLING_TOKENS", raising=False)
     ai_auth.install(FastAPI())
     logged = [line for line in capsys.readouterr().out.splitlines() if "gate active" not in line]
     assert logged == lines
+
+
+def test_startup_log_announces_the_tooling_gate_when_configured(monkeypatch, capsys):
+    """api #160: with TOOLING_TOKENS set, startup reports the tooling gate
+    as active instead of unconfigured."""
+    monkeypatch.setenv("TOOLING_TOKENS", "t1,t2")
+    monkeypatch.setenv("ACCOUNTS_INTERNAL_SECRET", "s")
+    ai_auth.install(FastAPI())
+    out = capsys.readouterr().out
+    assert "[ai_auth] tooling gate active, 2 token(s) configured" in out
 
 
 # -- X-Internal-Secret: another AI service forwarding an already-metered call --
@@ -435,24 +523,26 @@ def test_startup_log_says_whether_beta_metering_is_on(monkeypatch, capsys, meter
 def _caller(fake, token):
     if token == "user":
         return fake.headers()
+    if token == "tooling":
+        return dict(TOOLING, **{"X-Request-ID": str(uuid.uuid4())})
     return dict(BETA, **{"X-Request-ID": str(uuid.uuid4())})
 
 
-@pytest.mark.parametrize("token", ["user", "beta"])
+@pytest.mark.parametrize("token", ["user", "beta", "tooling"])
 def test_the_internal_secret_skips_metering(client, fake, token):
     headers = dict(_caller(fake, token), **{"X-Internal-Secret": INTERNAL_SECRET})
     assert client.post("/expand", headers=headers).status_code == 200
     assert fake.rows == {}
 
 
-@pytest.mark.parametrize("token", ["user", "beta"])
+@pytest.mark.parametrize("token", ["user", "beta", "tooling"])
 def test_a_wrong_internal_secret_is_metered(client, fake, token):
     headers = dict(_caller(fake, token), **{"X-Internal-Secret": "not-" + INTERNAL_SECRET})
     assert client.post("/expand", headers=headers).status_code == 200
     assert fake.statuses("expand") == ["ok"]
 
 
-@pytest.mark.parametrize("token", ["user", "beta"])
+@pytest.mark.parametrize("token", ["user", "beta", "tooling"])
 def test_the_internal_secret_through_the_tunnel_is_ignored(client, fake, token):
     """cloudflared adds Cf-Connecting-IP to everything it forwards; the AI
     services call each other on loopback. So the right secret arriving

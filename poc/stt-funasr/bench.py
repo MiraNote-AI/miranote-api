@@ -7,6 +7,13 @@ The corpus (clips, references) is not in this repo; --eval-dir points at the
 extracted stt-eval folder, whose score.py supplies the error-rate tokenizer so
 numbers stay comparable with its REPORT.md. Runs each clip twice, without and
 with the default hotwords, and prints MER/CER/WER per bucket plus latency.
+
+--url defaults to the local stt-funasr service, gated by its own
+STT_FUNASR_TOKEN (service.py). Pointed at the deployed MiraNote service
+instead, pass --token-env MIRANOTE_TOOLING_TOKEN and export that token
+(poc/accounts/README.md, Tooling daily caps; api #160) -- never the
+TestFlight beta token: a bulk run against it would exhaust the shared
+daily cap for every tester.
 """
 import argparse
 import importlib.util
@@ -39,6 +46,18 @@ def pct(values, q):
     return values[min(len(values) - 1, int(round(q * (len(values) - 1))))]
 
 
+def token(env_var: str) -> str:
+    value = os.environ.get(env_var)
+    if not value:
+        raise SystemExit(
+            f"{env_var} is not set. Pointed at the deployed service, not the local "
+            "stt-funasr instance? Pass --token-env MIRANOTE_TOOLING_TOKEN and export "
+            "that token (poc/accounts/README.md, Tooling daily caps) -- never the "
+            "TestFlight beta token."
+        )
+    return value
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--eval-dir", required=True)
@@ -50,7 +69,7 @@ def main():
     eval_dir = Path(args.eval_dir)
     score = load_score(eval_dir)
     rows = manifest(eval_dir)
-    headers = {"Authorization": f"Bearer {os.environ[args.token_env]}"}
+    headers = {"Authorization": f"Bearer {token(args.token_env)}"}
     out_dir = Path(args.out)
     out_dir.mkdir(exist_ok=True)
 

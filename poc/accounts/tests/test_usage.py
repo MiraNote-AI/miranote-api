@@ -86,26 +86,27 @@ def ledger(user_id):
     return run_sql("SELECT feature, status, cost_usd FROM ai_usage WHERE user_id = :u ORDER BY created_at", u=user_id)
 
 
-def reserve_beta(client, feature, request_id=None, headers=SECRET):
+def reserve_beta(client, feature, request_id=None, headers=SECRET, account="beta"):
     return client.post(
         "/usage/reserve_beta",
         headers=headers,
-        json={"feature": feature, "request_id": str(request_id or uuid.uuid4())},
+        json={"feature": feature, "request_id": str(request_id or uuid.uuid4()), "account": account},
     )
 
 
-def add_beta_usage(feature, n=1, status="ok", ago=dt.timedelta(0)):
+def add_beta_usage(feature, n=1, status="ok", ago=dt.timedelta(0), device_key_id="beta"):
     run_sql(
         "INSERT INTO ai_usage (request_id, user_id, device_key_id, feature, model, units, environment, status, created_at) "
-        "SELECT gen_random_uuid(), NULL, 'beta', :f, '', 1, 'Production', :s, now() - CAST(:ago AS interval) FROM generate_series(1, :n)",
-        f=feature, s=status, ago=ago, n=n,
+        "SELECT gen_random_uuid(), NULL, :d, :f, '', 1, 'Production', :s, now() - CAST(:ago AS interval) FROM generate_series(1, :n)",
+        f=feature, s=status, ago=ago, n=n, d=device_key_id,
     )
 
 
-def beta_ledger(feature):
+def beta_ledger(feature, device_key_id="beta"):
     return run_sql(
-        "SELECT status, cost_usd, device_key_id FROM ai_usage WHERE feature = :f AND user_id IS NULL ORDER BY created_at",
-        f=feature,
+        "SELECT status, cost_usd, device_key_id FROM ai_usage "
+        "WHERE feature = :f AND user_id IS NULL AND device_key_id = :d ORDER BY created_at",
+        f=feature, d=device_key_id,
     )
 
 
@@ -464,6 +465,79 @@ def test_parallel_retries_of_one_failed_beta_request_run_once(client):
     assert sorted(a.status_code for a in answers) == [200] + [409] * 7
     assert {a.json()["reason"] for a in answers if a.status_code == 409} == {"duplicate_request"}
     assert [row[0] for row in beta_ledger("expand")] == ["pending"]
+
+
+# --- the internal tooling token (api #160): own pool, own caps --------------
+
+
+def test_reserve_tooling_writes_a_row_with_no_user_tagged_tooling(client):
+    r = reserve_beta(client, "chat", account="tooling")
+    assert r.status_code == 200 and r.json()["plan"] == "tooling"
+    rows = beta_ledger("chat", device_key_id="tooling")
+    assert [row.status for row in rows] == ["pending"]
+    assert rows[0].device_key_id == "tooling"
+
+
+def test_tooling_daily_cap_reached_is_429_with_plan_tooling(client):
+    main.app.state.tooling_caps["chat"] = 2
+    for _ in range(2):
+        assert reserve_beta(client, "chat", account="tooling").status_code == 200
+    r = reserve_beta(client, "chat", account="tooling")
+    assert r.status_code == 429
+    body = r.json()
+    assert body["reason"] == "quota" and body["feature"] == "chat"
+    assert body["plan"] == "tooling" and body["limit"] == 2
+
+
+def test_tooling_and_beta_pools_do_not_share_a_cap(client):
+    """api #160: the tooling token must not shut off dictation for testers
+    by sharing the beta pool's cap, nor vice versa."""
+    main.app.state.beta_caps["chat"] = 1
+    main.app.state.tooling_caps["chat"] = 1
+    assert reserve_beta(client, "chat", account="beta").status_code == 200
+    assert reserve_beta(client, "chat", account="tooling").status_code == 200
+    assert reserve_beta(client, "chat", account="beta").status_code == 429
+    assert reserve_beta(client, "chat", account="tooling").status_code == 429
+    assert len(beta_ledger("chat", device_key_id="beta")) == 1
+    assert len(beta_ledger("chat", device_key_id="tooling")) == 1
+
+
+def test_a_retried_tooling_request_id_runs_again_only_if_it_failed(client):
+    request_id = uuid.uuid4()
+    assert reserve_beta(client, "chat", request_id, account="tooling").status_code == 200
+    r = reserve_beta(client, "chat", request_id, account="tooling")
+    assert r.status_code == 409 and r.json()["reason"] == "duplicate_request"
+    settle(client, request_id, "failed")
+    assert reserve_beta(client, "chat", request_id, account="tooling").status_code == 200
+    assert [row.status for row in beta_ledger("chat", device_key_id="tooling")] == ["pending"]
+
+
+def test_ai_gate_with_tooling_metering_off_leaves_the_real_ledger_alone(client, ai_client, monkeypatch):
+    """The tooling token follows the same METER_BETA_TOKENS switch as the
+    beta token (api #160): unset (the default), tooling calls past the cap
+    are all served, and no tooling row is written -- mirroring the beta
+    token's own off behaviour
+    (test_ai_gate_with_beta_metering_off_leaves_the_real_ledger_alone)."""
+    monkeypatch.setenv("TOOLING_TOKENS", "tooling-token")
+    monkeypatch.delenv("METER_BETA_TOKENS", raising=False)
+    main.app.state.tooling_caps["expand"] = 1
+    headers = {"Authorization": "Bearer tooling-token"}
+    for _ in range(3):
+        assert ai_client.post("/expand", headers=headers).status_code == 200
+    assert beta_ledger("expand", device_key_id="tooling") == []
+
+
+def test_ai_gate_meters_the_tooling_token_with_beta_metering_on(client, ai_client, monkeypatch):
+    monkeypatch.setenv("TOOLING_TOKENS", "tooling-token")
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")
+    main.app.state.tooling_caps["expand"] = 2
+    headers = {"Authorization": "Bearer tooling-token"}
+    for _ in range(2):
+        assert ai_client.post("/expand", headers=headers).status_code == 200
+    r = ai_client.post("/expand", headers=headers)
+    assert r.status_code == 429
+    assert r.json()["reason"] == "quota" and r.json()["plan"] == "tooling" and r.json()["feature"] == "expand"
+    assert [row.status for row in beta_ledger("expand", device_key_id="tooling")] == ["ok", "ok"]
 
 
 def test_settle_records_cost_for_a_beta_row(client):

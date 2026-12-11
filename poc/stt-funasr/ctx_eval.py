@@ -11,6 +11,13 @@ Three modes are run over HTTP: none (no hotwords at all), defaults (the
 service's shared list), and user (user context ahead of the defaults, exactly
 what voice-to-text sends). No audio or reference text is written to the repo;
 results go to --out.
+
+--url defaults to the local stt-funasr service, gated by its own
+STT_FUNASR_TOKEN (service.py). Pointed at the deployed MiraNote service
+instead, pass --token-env MIRANOTE_TOOLING_TOKEN and export that token
+(poc/accounts/README.md, Tooling daily caps; api #160) -- never the
+TestFlight beta token: a bulk run against it would exhaust the shared
+daily cap for every tester.
 """
 import argparse
 import collections
@@ -90,6 +97,18 @@ def mine_pairs(score, items, plain):
     return [{"from": a, "to": b} for (a, b), _ in found.most_common(N_PAIRS)]
 
 
+def token(env_var: str) -> str:
+    value = os.environ.get(env_var)
+    if not value:
+        raise SystemExit(
+            f"{env_var} is not set. Pointed at the deployed service, not the local "
+            "stt-funasr instance? Pass --token-env MIRANOTE_TOOLING_TOKEN and export "
+            "that token (poc/accounts/README.md, Tooling daily caps) -- never the "
+            "TestFlight beta token."
+        )
+    return value
+
+
 def transcribe(url, headers, path, extra):
     t0 = time.perf_counter()
     with open(path, "rb") as handle:
@@ -109,7 +128,7 @@ def main():
     eval_dir, out_dir = Path(args.eval_dir), Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     score = load_score(eval_dir)
-    headers = {"Authorization": f"Bearer {os.environ[args.token_env]}"}
+    headers = {"Authorization": f"Bearer {token(args.token_env)}"}
 
     rows = []
     for name in ("manifest_synthetic.jsonl", "manifest_real.jsonl"):

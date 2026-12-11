@@ -5,7 +5,7 @@ like the real one, keeping the users and the ledger in memory. The real
 service's side of the same contract is tested against Postgres in
 poc/accounts/tests/test_usage.py, including through ai_auth itself.
 
-    fake = FakeAccounts(caps={"expand": 1}, beta_caps={"expand": 1})
+    fake = FakeAccounts(caps={"expand": 1}, beta_caps={"expand": 1}, tooling_caps={"expand": 1})
     fake.install(monkeypatch)          # ai_auth talks to the fake
     headers = fake.headers()           # Authorization + X-Request-ID
     fake.calls                         # every path ai_auth asked for
@@ -31,7 +31,12 @@ RESETS_AT = "2026-12-01T00:00:00+00:00"
 
 
 class FakeAccounts:
-    def __init__(self, caps: Optional[Dict[str, int]] = None, beta_caps: Optional[Dict[str, int]] = None):
+    def __init__(
+        self,
+        caps: Optional[Dict[str, int]] = None,
+        beta_caps: Optional[Dict[str, int]] = None,
+        tooling_caps: Optional[Dict[str, int]] = None,
+    ):
         self.key = ec.generate_private_key(ec.SECP256R1())
         self.kid = "fake-kid"
         self.user_id = uuid.uuid4()
@@ -39,8 +44,9 @@ class FakeAccounts:
         self.users = {self.user_id}
         self.caps = caps or {}
         self.beta_caps = beta_caps or {}
+        self.tooling_caps = tooling_caps or {}
         self.reachable = True
-        self.rows: Dict[str, dict] = {}  # request_id -> {feature, status, beta}
+        self.rows: Dict[str, dict] = {}  # request_id -> {feature, status, account}
         self.settles: List[dict] = []
         # A test's knob on /usage/settle only, to prove settle no longer
         # sits on the response path (api #123, #112 follow-up).
@@ -72,7 +78,14 @@ class FakeAccounts:
 
     def beta_charged(self, feature: str) -> int:
         return sum(
-            1 for r in self.rows.values() if r["feature"] == feature and r["beta"] and r["status"] != "failed"
+            1 for r in self.rows.values()
+            if r["feature"] == feature and r["account"] == "beta" and r["status"] != "failed"
+        )
+
+    def tooling_charged(self, feature: str) -> int:
+        return sum(
+            1 for r in self.rows.values()
+            if r["feature"] == feature and r["account"] == "tooling" and r["status"] != "failed"
         )
 
     def statuses(self, feature: str) -> List[str]:
@@ -132,21 +145,24 @@ class FakeAccounts:
                 429,
                 json={"reason": "quota", "feature": feature, "plan": "free", "limit": cap, "resets_at": RESETS_AT},
             )
-        self.rows[body["request_id"]] = {"feature": feature, "status": "pending", "beta": False}
+        self.rows[body["request_id"]] = {"feature": feature, "status": "pending", "account": None}
         return httpx.Response(200, json={"request_id": body["request_id"]})
 
     def _reserve_beta(self, body: dict) -> httpx.Response:
         feature = body["feature"]
+        account = body.get("account", "beta")
+        caps = self.beta_caps if account == "beta" else self.tooling_caps
+        charged = self.beta_charged if account == "beta" else self.tooling_charged
         if body["request_id"] in self.rows and self.rows[body["request_id"]]["status"] != "failed":
             return httpx.Response(409, json={"reason": "duplicate_request"})
-        cap = self.beta_caps.get(feature)
-        if cap is not None and self.beta_charged(feature) >= cap:
+        cap = caps.get(feature)
+        if cap is not None and charged(feature) >= cap:
             return httpx.Response(
                 429,
-                json={"reason": "quota", "feature": feature, "plan": "beta", "limit": cap, "resets_at": RESETS_AT},
+                json={"reason": "quota", "feature": feature, "plan": account, "limit": cap, "resets_at": RESETS_AT},
             )
-        self.rows[body["request_id"]] = {"feature": feature, "status": "pending", "beta": True}
-        return httpx.Response(200, json={"request_id": body["request_id"], "plan": "beta"})
+        self.rows[body["request_id"]] = {"feature": feature, "status": "pending", "account": account}
+        return httpx.Response(200, json={"request_id": body["request_id"], "plan": account})
 
     def _settle(self, body: dict) -> httpx.Response:
         if self.settle_delay:
