@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import time
 import uuid
 from pathlib import Path
 
@@ -20,6 +21,7 @@ import pytest
 from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
+from starlette.background import BackgroundTask
 
 import ai_auth
 import beta_auth
@@ -78,7 +80,15 @@ def fake(monkeypatch):
 
 @pytest.fixture
 def client(fake):
-    return TestClient(_app(), raise_server_exceptions=False)
+    """A persistent-portal TestClient (entered via `with`): a bare
+    `TestClient(app)` tears down its event loop after every single request,
+    which cancels the background settle `ai_auth` schedules with
+    `asyncio.create_task` before it lands. A real, long-running service
+    keeps one event loop for its whole lifetime, so that cancellation is a
+    harness quirk, not something production does -- this fixture matches
+    production instead of the harness default."""
+    with TestClient(_app(), raise_server_exceptions=False) as c:
+        yield c
 
 
 BETA = {"Authorization": "Bearer beta-token"}
@@ -95,8 +105,63 @@ def test_no_token_is_401_missing_token(client):
 
 def test_a_user_token_is_metered_and_settled_ok(client, fake):
     assert client.post("/expand", headers=fake.headers()).status_code == 200
+    fake.wait_for_settle("expand")
     assert fake.statuses("expand") == ["ok"]
     assert fake.settles[0]["cost_usd"] == ai_auth.COST_USD["expand"]
+
+
+def _wait_until(predicate, timeout=2.0):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.01)
+    raise AssertionError("condition not met within {}s".format(timeout))
+
+
+def test_a_slow_settle_hangs_off_the_response_as_its_own_background_task():
+    """api #123 (#112 follow-up): settle used to block the gate itself
+    (`await asyncio.to_thread(ticket.settle, ...)` before returning the
+    response), so a slow settle made the whole answer slower. Now
+    `_attach_settle` hangs it off the response as Starlette's own
+    BackgroundTask, which Response.__call__ always runs after sending the
+    response body, never before -- so a slow settle cannot delay what the
+    caller sees. (Not provable by timing a TestClient call: unlike a real
+    socket, which has already delivered the body by then, TestClient has
+    no way to tell "body sent" apart from "the whole ASGI call finished",
+    so its measured elapsed time would include the background task too.)"""
+    ticket = ai_auth.Ticket(uuid.uuid4(), "expand")
+
+    class FakeResponse:
+        background = None
+
+    response = FakeResponse()
+    ai_auth._attach_settle(response, ticket, True)
+
+    assert isinstance(response.background, BackgroundTask)
+    assert response.background.func == ticket.settle
+    assert response.background.args == (True,)
+
+
+def test_a_failing_settle_does_not_fail_the_response_and_leaves_the_row_pending(client, fake, monkeypatch):
+    """A settle that cannot reach accounts (a network blip after reserve)
+    never surfaces to the caller: the response is still the handler's own
+    answer, and the row stays pending -- still counted, never lost or
+    double counted (settle() never raises; see its docstring)."""
+    attempts = []
+    handle = fake.handle
+
+    def flaky(request):
+        if request.url.path == "/usage/settle":
+            attempts.append(1)
+            raise httpx.ConnectError("settle unreachable", request=request)
+        return handle(request)
+
+    monkeypatch.setattr(ai_auth, "TRANSPORT", httpx.MockTransport(flaky))
+    r = client.post("/expand", headers=fake.headers())
+    assert r.status_code == 200
+    _wait_until(lambda: len(attempts) >= 1)
+    assert fake.statuses("expand") == ["pending"]
 
 
 def test_expired_token_is_401_token_expired(client, fake):
@@ -129,6 +194,7 @@ def test_over_cap_is_429_with_the_reset_time(client, fake):
 def test_a_failed_provider_call_is_not_charged(client, fake):
     assert client.post("/expand", params={"fail": True}, headers=fake.headers()).status_code == 502
     assert client.post("/expand", params={"crash": True}, headers=fake.headers()).status_code == 500
+    fake.wait_for_settle("expand")
     assert fake.statuses("expand") == ["failed", "failed"]
     assert fake.charged("expand") == 0
 
@@ -143,7 +209,9 @@ def test_a_retry_of_a_counted_request_is_409(client, fake):
 def test_a_retry_of_a_failed_request_runs_again(client, fake):
     headers = fake.headers()
     client.post("/expand", params={"fail": True}, headers=headers)
+    fake.wait_for_settle("expand")
     assert client.post("/expand", headers=headers).status_code == 200
+    fake.wait_for_settle("expand")
     assert fake.statuses("expand") == ["ok"]
 
 
@@ -231,6 +299,7 @@ def test_beta_always_path_keeps_the_beta_token_with_the_flag_off(client, fake, m
     assert client.post("/mood", headers=BETA).status_code == 200
     assert fake.rows == {}
     assert client.post("/mood", headers=fake.headers()).status_code == 200
+    fake.wait_for_settle("mood")
     assert fake.statuses("mood") == ["ok"]
 
 
