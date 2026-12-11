@@ -88,8 +88,9 @@ Errors carry a machine-readable `detail` (`invalid_token` 401,
 so the request is not decoded after the caller has given up. voice-to-text
 falls back to Whisper on any of these.
 
-Default hotwords live in `hotwords.json` (ASCII file, non-ASCII words are
-`\uXXXX` escapes so the repo stays CJK-free). They are the retrieval
+Default hotwords live in `hotwords.json`: product terms only (MiraNote,
+Mira, TestFlight); anything user-specific comes with the request. The file
+is ASCII; a non-ASCII word goes in as a `\uXXXX` escape. These are the retrieval
 candidates only when a request has no hotwords of its own. Point
 `STT_FUNASR_HOTWORDS_FILE` at another file to override.
 
@@ -153,16 +154,18 @@ once at startup and stays warm.
 ./uninstall_service.sh     # stop and remove
 ```
 
-`com.jiachen.miranote-stt-funasr.plist` follows this Mac's other personal
-launchd agents (`~/Library/LaunchAgents/com.jiachen.*.plist`): starts at
-login, restarts on crash or `kill`, logs to `service.log` in this directory.
+`ai.miranote.stt.plist` is a launchd user agent: starts at login, restarts
+on crash or `kill`, logs to `service.log` in this directory. An install
+from before the rename runs under the label `com.jiachen.miranote-stt-funasr`;
+remove it first (`launchctl bootout gui/$(id -u)/com.jiachen.miranote-stt-funasr`
+and delete its plist in `~/Library/LaunchAgents`), since both bind port 8790.
 `install_service.sh` checks for `.venv` and `.env` first and fills in the
 absolute paths before copying the plist into `~/Library/LaunchAgents`.
 
 ```bash
-launchctl print gui/$(id -u)/com.jiachen.miranote-stt-funasr   # status
-tail -f service.log                                            # logs
-curl http://127.0.0.1:8790/health                               # health
+launchctl print gui/$(id -u)/ai.miranote.stt   # status
+tail -f service.log                             # logs
+curl http://127.0.0.1:8790/health               # health
 ```
 
 Killing the process (`kill <pid>`) is restarted by launchd (`KeepAlive`).
