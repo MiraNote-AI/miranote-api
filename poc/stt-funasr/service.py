@@ -232,6 +232,30 @@ def rss_mb(pid: Optional[int]) -> Optional[float]:
     return round(int(out.stdout.strip()) / 1024, 1) if out.stdout.strip() else None
 
 
+NLTK_SETUP = ("python3 -m nltk.downloader cmudict averaged_perceptron_tagger "
+              "averaged_perceptron_tagger_eng")
+
+
+def check_phonetics() -> None:
+    """Run retrieval (g2p_en and its NLTK data, pypinyin) once, before the
+    model loads, so missing data stops startup with a clear message.
+
+    g2p_en's import-time download fetches cmudict and the old
+    averaged_perceptron_tagger, but nltk >= 3.9 reads
+    averaged_perceptron_tagger_eng. Without it every request raised
+    LookupError in retrieval and answered 500, and voice-to-text quietly
+    answered from Whisper while /health said ok.
+    """
+    try:
+        retrieve("MiraNote \u7b14\u8bb0", ["MiraNote"], 1, 1.0)
+    except LookupError as error:
+        lines = [line.strip() for line in str(error).splitlines() if "Resource" in line]
+        raise RuntimeError(
+            f"NLTK data for phonetic matching is missing ({(lines or [''])[0][:120]}). "
+            f"Run `.venv/bin/{NLTK_SETUP}` in this directory; see README.md Setup."
+        ) from error
+
+
 def require_token(creds: Optional[HTTPAuthorizationCredentials] = Depends(_bearer)):
     supplied = creds.credentials if creds else ""
     if not TOKEN or not hmac.compare_digest(supplied.encode(), TOKEN.encode()):
@@ -244,6 +268,7 @@ async def lifespan(app: FastAPI):
     global _asr, _device, _default_hotwords
     if not TOKEN:
         raise RuntimeError("STT_FUNASR_TOKEN is not set; refusing to start unauthenticated.")
+    check_phonetics()   # seconds, so before the model's minute-long load
     _default_hotwords = load_default_hotwords(HOTWORDS_FILE)
     _device, _asr = load_models()
     print(f"[stt] ready: {ASR_MODEL_ID} on {_device}, {len(_default_hotwords)} default "

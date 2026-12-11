@@ -4,6 +4,7 @@ faked. Equivalence of gate.merge with the eval code is checked against the eval
 caches (debug/stt-eval/step2/equiv.py), not here."""
 from __future__ import annotations
 
+import asyncio
 import sys
 from pathlib import Path
 
@@ -115,3 +116,33 @@ def test_main_refuses_a_non_loopback_host(monkeypatch):
     monkeypatch.setattr(svc, "HOST", "0.0.0.0")
     with pytest.raises(SystemExit):
         svc.main()
+
+
+async def _start_and_stop():
+    async with svc.lifespan(svc.app):
+        pass
+
+
+def test_startup_fails_before_the_model_load_without_phonetic_data(monkeypatch):
+    # nltk >= 3.9 reads averaged_perceptron_tagger_eng, which g2p_en's own
+    # import-time download never fetches. Without a startup check, every
+    # request raised LookupError in retrieval and answered 500, so
+    # voice-to-text quietly fell back to Whisper while /health said ok.
+    def missing(*args, **kwargs):
+        raise LookupError("Resource 'averaged_perceptron_tagger_eng' not found.")
+
+    monkeypatch.setattr(svc, "TOKEN", "t")
+    monkeypatch.setattr(svc, "retrieve", missing)
+    monkeypatch.setattr(svc, "load_models",
+                        lambda: pytest.fail("the model loaded before the phonetic check"))
+    with pytest.raises(RuntimeError, match="nltk.downloader"):
+        asyncio.run(_start_and_stop())
+
+
+def test_startup_checks_phonetics_then_loads_the_model(monkeypatch):
+    calls = []
+    monkeypatch.setattr(svc, "TOKEN", "t")
+    monkeypatch.setattr(svc, "retrieve", lambda *a, **k: calls.append("phonetics") or [])
+    monkeypatch.setattr(svc, "load_models", lambda: calls.append("model") or ("cpu", object()))
+    asyncio.run(_start_and_stop())
+    assert calls == ["phonetics", "model"]

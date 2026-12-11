@@ -87,7 +87,16 @@ candidates only when a request has no hotwords of its own. Point
 cd poc/stt-funasr
 uv venv .venv --python 3.12
 uv pip install --python .venv/bin/python3 -r requirements.txt
+.venv/bin/python3 -m nltk.downloader cmudict averaged_perceptron_tagger averaged_perceptron_tagger_eng
 ```
+
+The last line fetches the NLTK data `g2p_en` (phonetic matching) reads, into
+`~/nltk_data`. `g2p_en` tries to download the first two itself on import, but
+the nltk version these requirements resolve to (3.10) tags with
+`averaged_perceptron_tagger_eng`, which nothing else fetches. The service
+checks at startup and refuses to start without it, before loading the model;
+otherwise every request would fail and voice-to-text would answer from
+Whisper.
 
 Create `.env` here (git-ignored; never commit it):
 
