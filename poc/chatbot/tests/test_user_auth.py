@@ -55,6 +55,7 @@ def test_a_valid_user_token_is_served_and_charged(svc):
     http, turn, accounts = svc
     r = chat(http, accounts.headers())
     assert r.status_code == 200 and r.json()["reply"] == "Hi there."
+    accounts.wait_for_settle("chat")
     assert accounts.statuses("chat") == ["ok"]
 
 
@@ -78,6 +79,7 @@ def test_a_failed_provider_call_is_not_charged(svc):
     http, turn, accounts = svc
     turn.fail = True
     assert chat(http, accounts.headers()).status_code == 502
+    accounts.wait_for_settle("chat")
     assert accounts.statuses("chat") == ["failed"]
     turn.fail = False
     assert chat(http, accounts.headers()).status_code == 200

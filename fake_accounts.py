@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import time
 import uuid
 from typing import Dict, List, Optional
 
@@ -41,6 +42,9 @@ class FakeAccounts:
         self.reachable = True
         self.rows: Dict[str, dict] = {}  # request_id -> {feature, status, beta}
         self.settles: List[dict] = []
+        # A test's knob on /usage/settle only, to prove settle no longer
+        # sits on the response path (api #123, #112 follow-up).
+        self.settle_delay: float = 0.0
         # Every request ai_auth sent here, by path, in order -- answered or
         # not (reachable False still logs the attempt).
         self.calls: List[str] = []
@@ -73,6 +77,19 @@ class FakeAccounts:
 
     def statuses(self, feature: str) -> List[str]:
         return [r["status"] for r in self.rows.values() if r["feature"] == feature]
+
+    def wait_for_settle(self, feature: str, timeout: float = 2.0) -> None:
+        """Settles land after the response now (ai_auth, api #123): polls
+        until nothing for `feature` is still `pending`, for a test that
+        wants to read the ledger right after a request. A settle designed
+        to never land (accounts unreachable) must not be waited for with
+        this -- it would just time out."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if "pending" not in self.statuses(feature):
+                return
+            time.sleep(0.01)
+        raise AssertionError("settle for {} did not land within {}s".format(feature, timeout))
 
     # -- the service --------------------------------------------------------
 
@@ -132,6 +149,8 @@ class FakeAccounts:
         return httpx.Response(200, json={"request_id": body["request_id"], "plan": "beta"})
 
     def _settle(self, body: dict) -> httpx.Response:
+        if self.settle_delay:
+            time.sleep(self.settle_delay)
         self.settles.append(body)
         row = self.rows.get(body["request_id"])
         if row is None:

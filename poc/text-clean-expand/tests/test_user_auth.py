@@ -28,6 +28,7 @@ def test_a_valid_user_token_is_served_and_charged(svc):
     fake_llm.reply_with("Polished.")
     r = http.post("/polish", json={"text": "polish me"}, headers=accounts.headers())
     assert r.status_code == 200 and r.json()["polished"] == "Polished."
+    accounts.wait_for_settle("expand")
     assert accounts.statuses("expand") == ["ok"]
 
 
@@ -55,6 +56,7 @@ def test_rewrite_is_metered_on_the_expand_cap(svc):
     body = {"text": "x", "instruction": "warmer"}
     fake_llm.reply_with("Warmer.")
     assert http.post("/rewrite", json=body, headers=accounts.headers()).status_code == 200
+    accounts.wait_for_settle("expand")
     assert accounts.statuses("expand") == ["ok"]
     r = http.post("/rewrite", json=body, headers=accounts.headers())
     assert r.status_code == 429
@@ -67,6 +69,7 @@ def test_a_cut_rewrite_is_a_502_and_not_charged(svc):
     fake_llm.reply_with(("The morning light was", "length"))
     r = http.post("/rewrite", json={"text": "x", "instruction": "warmer"}, headers=accounts.headers())
     assert r.status_code == 502
+    accounts.wait_for_settle("expand")
     assert accounts.statuses("expand") == ["failed"]
 
 
@@ -81,6 +84,7 @@ def test_a_failed_provider_call_is_not_charged(svc):
     http, fake_llm, accounts = svc
     # Nothing scripted: the fake model raises, the route answers 502.
     assert http.post("/polish", json={"text": "x"}, headers=accounts.headers()).status_code == 502
+    accounts.wait_for_settle("expand")
     assert accounts.statuses("expand") == ["failed"]
     fake_llm.reply_with("Polished.")
     assert http.post("/polish", json={"text": "x"}, headers=accounts.headers()).status_code == 200
@@ -94,6 +98,7 @@ def test_a_failed_retry_after_a_paid_first_call_is_served_and_charged(svc):
     fake_llm.reply_with(chr(0x4ECA) + chr(0x5929) + chr(0x5F88) + chr(0x7D2F))  # the retry fails
     r = http.post("/polish", json={"text": "today very tired"}, headers=accounts.headers())
     assert r.status_code == 200
+    accounts.wait_for_settle("expand")
     assert accounts.statuses("expand") == ["ok"]
 
 

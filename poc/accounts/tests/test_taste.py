@@ -199,6 +199,50 @@ def test_the_endpoint_is_404_unless_turned_on(clean_db, monkeypatch):
     assert stored() == 0
 
 
+# --- the daily cap (api #123, #119 follow-up) ---------------------------------
+
+
+def add_events_bulk(user_id, n, ago=dt.timedelta(0)):
+    run_sql(
+        "INSERT INTO taste_events (event_id, user_id, session_id, occurred_at, received_at, app_version, "
+        "build, tz_offset_minutes, event_version, name, surface, item_type, item_id, action) "
+        "SELECT gen_random_uuid(), :u, gen_random_uuid(), now() - CAST(:ago AS interval), "
+        "now() - CAST(:ago AS interval), '1.0', '1', 0, 1, 'font_choice', 'font_picker', 'font', "
+        "'serif-02', 'shown' FROM generate_series(1, :n)",
+        u=user_id, ago=ago, n=n,
+    )
+
+
+def test_at_the_daily_cap_the_next_batch_is_429(client):
+    user = new_user()
+    add_events_bulk(user, taste.TASTE_EVENTS_DAILY_CAP)
+    r = post(client, user, event())
+    assert r.status_code == 429, r.text
+    assert r.json()["reason"] == "quota" and r.json()["feature"] == "taste_events"
+    assert r.json()["limit"] == taste.TASTE_EVENTS_DAILY_CAP
+    assert r.json()["resets_at"]
+    assert stored(user) == taste.TASTE_EVENTS_DAILY_CAP
+
+
+def test_just_under_the_daily_cap_is_unaffected(client):
+    user = new_user()
+    add_events_bulk(user, taste.TASTE_EVENTS_DAILY_CAP - 1)
+    assert post(client, user, event()).json() == {"stored": 1, "duplicates": 0}
+    assert stored(user) == taste.TASTE_EVENTS_DAILY_CAP
+
+
+def test_events_older_than_the_rolling_window_do_not_count_against_the_cap(client):
+    user = new_user()
+    add_events_bulk(user, taste.TASTE_EVENTS_DAILY_CAP, ago=dt.timedelta(hours=25))
+    assert post(client, user, event()).json() == {"stored": 1, "duplicates": 0}
+
+
+def test_the_daily_cap_is_per_user(client):
+    user, other = new_user(), new_user()
+    add_events_bulk(user, taste.TASTE_EVENTS_DAILY_CAP)
+    assert post(client, other, event()).json() == {"stored": 1, "duplicates": 0}
+
+
 # --- the switch: GET / PUT /me/preferences ------------------------------------
 
 
