@@ -182,7 +182,7 @@ Where it goes:
 | stage | use |
 |---|---|
 | `funasr` engine | the full lexicon, up to `user_context.MAX_HOTWORDS` (500) terms: the `to` side of each correction first, then `hotwords` in the order sent, deduped. The service runs phonetic retrieval over this list against what it actually heard and biases decoding toward only the terms it retrieved -- see `../stt-funasr/README.md`. `history` goes along as the service's preceding-text context |
-| Whisper (engine, or fallback when the service is down) | the same terms as a short `initial_prompt` (at most 40 terms / 200 characters) |
+| Whisper (engine, or fallback when the service is down) | only with `WHISPER_CONTEXT_PROMPT=1` (default off; unmeasured, and Whisper can echo a prompt on silence): the same terms as a short `initial_prompt` (at most 40 terms / 200 characters) |
 | LLM correction pass | **not used.** Measured harmful (`debug/stt-eval/ctx_eval/CORRECTION.md`): a text-only correction model has no access to the audio, so it cannot tell "this is a word this user sometimes uses" from "this is the word in this recording" -- every traceable case of the context block changing a word inserted a vocabulary term the speaker did not say. The correction prompt is the original one, unchanged by context |
 | `yanyi` engine | ignored |
 
@@ -311,6 +311,7 @@ LLM_MODEL=Qwen/Qwen2.5-7B-Instruct
 | Variable          | Default  | Notes |
 |-------------------|----------|-------|
 | `WHISPER_MODEL`   | `medium` | `tiny` / `base` / `small` / `medium` / `large` -- larger = slower + more accurate + bigger download |
+| `WHISPER_CONTEXT_PROMPT` | off | `1` passes the request's `context` terms to Whisper as `initial_prompt`. Off because the bias is unmeasured on Whisper |
 
 ## Endpoints
 

@@ -31,6 +31,12 @@ load_dotenv()
 # ---------- Config ----------
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "medium")
 
+# Off by default: the context-as-initial_prompt bias was never measured on
+# Whisper, and Whisper is known to echo its prompt back on silence or noise.
+WHISPER_CONTEXT_PROMPT = (
+    os.getenv("WHISPER_CONTEXT_PROMPT", "").strip().lower() in ("1", "true", "yes")
+)
+
 # Which engine answers /transcribe. "whisper" runs the local model; "yanyi"
 # calls the hosted YanYi API; "funasr" calls our self-hosted Qwen3-ASR
 # service (poc/stt-funasr) and falls back to local Whisper when it cannot answer. Deliberately a restart-time choice rather than a
@@ -524,10 +530,10 @@ async def transcribe(
         elif engine == "whisper":
             try:
                 # Whisper has no hotword list; the closest thing is a short
-                # initial_prompt. Passed only when there is context, so a
-                # request without one decodes exactly as before.
+                # initial_prompt. Passed only when WHISPER_CONTEXT_PROMPT is on
+                # and there is context, so otherwise it decodes exactly as before.
                 extra: Dict[str, Any] = {}
-                if user_ctx.whisper_prompt():
+                if WHISPER_CONTEXT_PROMPT and user_ctx.whisper_prompt():
                     extra["initial_prompt"] = user_ctx.whisper_prompt()
                 if lang == "auto":
                     result = await asyncio.to_thread(
