@@ -136,6 +136,10 @@ class _Handler(BaseHTTPRequestHandler):
             time.sleep(1.5)
         if self.mode == "401":
             self._send(401, {"detail": "invalid_token"})
+        elif self.mode == "busy":
+            self._send(503, {"error": "busy"})
+        elif self.mode == "too_long":
+            self._send(413, {"detail": "audio_too_long"})
         elif self.mode == "html":
             self._send(200, None)
         else:
@@ -203,3 +207,23 @@ def test_client_non_json_body_raises(server):
     with pytest.raises(funasr_client.FunAsrError) as info:
         funasr_client.transcribe(audio, base_url=url, token="t")
     assert info.value.code == "malformed_response"
+
+
+@pytest.mark.parametrize("mode, status, code", [
+    ("busy", 503, "busy"),
+    ("too_long", 413, "audio_too_long"),
+])
+def test_busy_and_too_long_fall_back_to_whisper(funasr_app, server, monkeypatch,
+                                                mode, status, code):
+    # The real client against a service answering busy / over the cap.
+    client, main, _ = funasr_app
+    url, audio = server
+    _Handler.mode = mode
+    with pytest.raises(funasr_client.FunAsrError) as info:
+        funasr_client.transcribe(audio, base_url=url, token="t")
+    assert (info.value.status, info.value.code) == (status, code)
+    monkeypatch.setattr(main, "funasr_transcribe", funasr_client.transcribe)
+    monkeypatch.setattr(main, "STT_FUNASR_URL", url)
+    body = _post(client, correct="false").json()
+    assert body["engine"] == "whisper" and body["fallback_from"] == "funasr"
+    assert body["raw_text"] == "hello world"

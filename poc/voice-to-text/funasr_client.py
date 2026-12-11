@@ -21,7 +21,9 @@ Wire contract (see poc/stt-funasr/service.py):
             "latency_s": float, "retrieved": int, "latencies": {...}}
     `text` is the transcript; `clean` is the same with fillers and stutter
     repeats removed by rule (passed through as `clean_text`).
-    non-200 -> {"detail": "<machine readable code>"}
+    non-200 -> {"detail": "<machine readable code>"}, except
+    503 -> {"error": "busy"} (the model stayed taken; see the service's
+    STT_FUNASR_QUEUE_TIMEOUT). 413 also covers audio over its duration cap.
 
 Stdlib only, like yanyi_client.py. The service decodes any container itself,
 so the recording is sent as it arrived.
@@ -95,7 +97,8 @@ def transcribe(
     except urllib.error.HTTPError as error:
         code = None
         try:
-            code = json.loads(error.read().decode("utf-8")).get("detail")
+            body = json.loads(error.read().decode("utf-8"))
+            code = body.get("detail") or body.get("error")
         except Exception:  # noqa: BLE001 -- an unreadable body must not mask the status
             pass
         raise FunAsrError(f"Fun-ASR service answered HTTP {error.code} {code}",

@@ -82,7 +82,11 @@ Response: `{"text", "clean", "engine", "duration_s", "latency_s",
 
 Errors carry a machine-readable `detail` (`invalid_token` 401,
 `audio_too_small` 422, `undecodable_audio` 422, `audio_too_large` 413,
-`transcribe_failed` 500).
+`audio_too_long` 413 above `STT_FUNASR_MAX_SECONDS`, `transcribe_failed`
+500), except busy: when the model stays taken for
+`STT_FUNASR_QUEUE_TIMEOUT` seconds the answer is 503 `{"error": "busy"}`,
+so the request is not decoded after the caller has given up. voice-to-text
+falls back to Whisper on any of these.
 
 Default hotwords live in `hotwords.json` (ASCII file, non-ASCII words are
 `\uXXXX` escapes so the repo stays CJK-free). They are the retrieval
@@ -129,6 +133,8 @@ The first start downloads about 4 GB of weights (cached under
 | `STT_FUNASR_RETRIEVAL_K` | 20 | loop2 |
 | `STT_FUNASR_RETRIEVAL_THRESHOLD` | 0.3 | loop2 |
 | `STT_FUNASR_MAX_BYTES` | 32 MiB | upload ceiling |
+| `STT_FUNASR_MAX_SECONDS` | 180 | longest audio accepted; longer answers 413 before the decode |
+| `STT_FUNASR_QUEUE_TIMEOUT` | 20 | seconds a request waits for the model before 503 busy; keep it below voice-to-text's `STT_FUNASR_TIMEOUT` (25) |
 | `FFMPEG_BIN` | bundled imageio-ffmpeg | |
 
 ## Run by hand

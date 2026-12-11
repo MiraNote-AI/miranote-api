@@ -40,6 +40,10 @@ Config (environment):
     STT_FUNASR_RETRIEVAL_K           default 20 (loop2)
     STT_FUNASR_RETRIEVAL_THRESHOLD   default 0.3 (loop2)
     STT_FUNASR_MAX_BYTES upload ceiling, default 33554432
+    STT_FUNASR_MAX_SECONDS  longest audio accepted, default 180 (413 above)
+    STT_FUNASR_QUEUE_TIMEOUT  seconds a request waits for the model before
+                         answering 503 {"error": "busy"}, default 20 (below
+                         voice-to-text's STT_FUNASR_TIMEOUT of 25)
     FFMPEG_BIN           optional; default is the binary bundled by imageio-ffmpeg
 """
 from __future__ import annotations
@@ -63,6 +67,7 @@ from typing import Dict, List, Optional  # noqa: E402
 import numpy as np  # noqa: E402
 from dotenv import load_dotenv  # noqa: E402
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile  # noqa: E402
+from fastapi.responses import JSONResponse  # noqa: E402
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer  # noqa: E402
 
 from disfluency import clean  # noqa: E402
@@ -91,11 +96,17 @@ MAX_HOTWORDS = int(os.getenv("STT_FUNASR_MAX_HOTWORDS", "80"))
 MAX_REQUEST_HOTWORDS = int(os.getenv("STT_FUNASR_MAX_REQUEST_HOTWORDS", "500"))
 RETRIEVAL_K = int(os.getenv("STT_FUNASR_RETRIEVAL_K", "20"))
 RETRIEVAL_THRESHOLD = float(os.getenv("STT_FUNASR_RETRIEVAL_THRESHOLD", "0.3"))
+MAX_SECONDS = float(os.getenv("STT_FUNASR_MAX_SECONDS", "180"))
+QUEUE_TIMEOUT = float(os.getenv("STT_FUNASR_QUEUE_TIMEOUT", "20"))
 _bearer = HTTPBearer(auto_error=False)
 _asr = None
 _device = None
 _model_lock = threading.Lock()   # one heavy job at a time
 _default_hotwords: List[str] = []
+
+
+class Busy(Exception):
+    """The model stayed taken for QUEUE_TIMEOUT seconds."""
 
 
 def load_default_hotwords(path: Path) -> List[str]:
@@ -208,10 +219,16 @@ def _timed(latencies: Dict[str, float], key: str, fn, *args):
 
 def transcribe_pipeline(audio: np.ndarray, duration: float, request_hotwords: List[str],
                         use_default_hotwords: bool, history: str) -> Dict[str, object]:
-    """Run the method above under `_model_lock` (one heavy job at a time)."""
+    """Run the method above under `_model_lock` (one heavy job at a time).
+
+    Raises Busy when the lock is not free within QUEUE_TIMEOUT: by then the
+    caller is about to give up and fall back, so the decode would be wasted.
+    """
     latencies: Dict[str, float] = {}
     candidates = request_hotwords or (_default_hotwords if use_default_hotwords else [])
-    with _model_lock:
+    if not _model_lock.acquire(timeout=QUEUE_TIMEOUT):
+        raise Busy()
+    try:
         h0 = _timed(latencies, "h0", run_asr, audio, "")
         retrieved = [t for t, _ in _timed(latencies, "retrieval", retrieve, h0, candidates,
                                           RETRIEVAL_K, RETRIEVAL_THRESHOLD)]
@@ -221,6 +238,8 @@ def transcribe_pipeline(audio: np.ndarray, duration: float, request_hotwords: Li
             # An empty context is the h0 call again; skip the identical decode.
             h1 = _timed(latencies, "h1", run_asr, audio, ctx) if ctx else h0
             text, _ = _timed(latencies, "gate", merge, h0, h1, GATE_THR, GATE_MAXLEN)
+    finally:
+        _model_lock.release()
     return {"text": text, "clean": clean(text, candidates), "retrieved_terms": retrieved,
             "latencies": latencies, "h0": h0, "h1": h1}
 
@@ -331,9 +350,15 @@ def transcribe(
             raise HTTPException(status_code=422, detail="undecodable_audio")
         audio = read_wav(wav)
     duration = len(audio) / 16000.0
+    if duration > MAX_SECONDS:
+        # The model caps its output per chunk, so a long dictation would come
+        # back cut off with no signal; refuse it before the decode instead.
+        raise HTTPException(status_code=413, detail="audio_too_long")
     try:
         result = transcribe_pipeline(audio, duration, parse_hotwords(hotwords),
                                      use_default_hotwords, (history or "")[-HISTORY_CHARS:])
+    except Busy:
+        return JSONResponse(status_code=503, content={"error": "busy"})
     except Exception as error:  # noqa: BLE001 -- log detail, return a code
         print(f"[stt] decode failed: {type(error).__name__}: {error}")
         raise HTTPException(status_code=500, detail="transcribe_failed")

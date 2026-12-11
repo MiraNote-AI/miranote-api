@@ -122,7 +122,7 @@ service's rule cleanup comes back alongside as `clean_text` (fillers and
 stutter repeats removed); it is `null` when Whisper answered.
 
 The service can be stopped, so **any** failure (timeout, refused, bad token,
-5xx, malformed body) is logged and that request is answered by local Whisper
+503 busy, 413 over its duration cap, other 5xx, malformed body) is logged and that request is answered by local Whisper
 instead. The user's request never fails because the service is down. Whisper
 is therefore preloaded in this mode too, and the response says what happened:
 `engine` is `whisper` and `fallback_from` is `"funasr"` on a fallback, while
