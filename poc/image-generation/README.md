@@ -147,9 +147,12 @@ curl -s -X POST http://localhost:8001/generate \
 ```
 
 Returns `images` (a list of base64 PNGs). Stickers have their background removed
-unless `matte` says otherwise; backgrounds are returned as-is. A Vision failure
-here answers **503** and discards the generated image rather than quietly
-re-cutting it with a different remover.
+unless `matte` says otherwise; backgrounds are returned as-is. With the
+`vision` matte the response also carries `unmatted`: the indices of images
+Vision found no subject in, returned with their background on rather than
+discarded (the app's own on-device pass does the same). The Vision helper
+being down answers **503** and discards the generated image rather than
+quietly re-cutting it with a different remover.
 
 ### `POST /cutout` — multipart upload + query params
 
@@ -163,6 +166,15 @@ re-cutting it with a different remover.
 curl -s -X POST "http://localhost:8001/cutout?prompt=the%20cat" \
   -F "file=@demo_data/2.jpeg"
 ```
+
+When Vision answers that it cannot matte the picture -- most often "no
+foreground instances", on a photo with no salient subject -- a prompted cutout
+looks for the named object without the matte: `hybrid_sam_union` on the
+original photo. The response then says `"mode_used": "hybrid_sam_union"` and
+`"fallback": {"from": "hybrid_sam_prebg_vision", "reason": "no_subject"}`, and
+it answers **404** if the detectors find nothing either. A cutout with no
+prompt answers **422** for the same picture. **503** means only that the Vision
+helper is down: it did not start, died, timed out, or failed on its own side.
 
 ### `POST /stylize` — multipart upload + query params
 

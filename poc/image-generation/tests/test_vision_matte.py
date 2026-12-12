@@ -142,6 +142,81 @@ class TimeoutTests(unittest.TestCase):
         self.assertIn("unreadable reply", str(caught.exception))
 
 
+class ReplyClassificationTests(unittest.TestCase):
+    """The helper answering about this picture is not the helper being down.
+
+    Both used to raise VisionMatteUnavailable, and main.py answered both 503,
+    which the app reads as a spent provider quota (api #167). The picture's
+    own problems now raise VisionMatteRejected -- still a subclass, so a
+    caller that only knows the old class keeps answering as before -- and
+    everything else stays exactly what it was.
+    """
+
+    def setUp(self):
+        vision_matte._reset()
+        self.addCleanup(vision_matte._reset)
+
+    def _raised(self, reply: str) -> Exception:
+        helper = FakeHelper(reply=reply)
+        with mock.patch.object(vision_matte, "_helper", return_value=helper):
+            with self.assertRaises(vision_matte.VisionMatteUnavailable) as caught:
+                vision_matte.remove_background(b"raw")
+        self.assertEqual(helper.kill_count, 0, "an answer is not a reason to kill it")
+        return caught.exception
+
+    def test_no_foreground_is_no_subject(self):
+        error = self._raised('{"ok":false,"error":"no foreground instances"}\n')
+        self.assertIsInstance(error, vision_matte.VisionMatteNoSubject)
+        self.assertIsInstance(error, vision_matte.VisionMatteRejected)
+        self.assertEqual(error.reason, "no_subject")
+        self.assertIn("no foreground instances", str(error))
+
+    def test_cannot_load_is_rejected_but_not_no_subject(self):
+        error = self._raised('{"ok":false,"error":"cannot load /tmp/x/in.png"}\n')
+        self.assertIsInstance(error, vision_matte.VisionMatteRejected)
+        self.assertNotIsInstance(error, vision_matte.VisionMatteNoSubject)
+        self.assertEqual(error.reason, "cannot_load")
+
+    def test_unsupported_pixel_format_is_rejected(self):
+        error = self._raised('{"ok":false,"error":"unsupported cutout pixel format"}\n')
+        self.assertIsInstance(error, vision_matte.VisionMatteRejected)
+        self.assertEqual(error.reason, "unsupported_pixel_format")
+
+    def test_a_failure_on_the_helpers_side_stays_unavailable(self):
+        """It could not write its own temp output: nothing about the picture."""
+        for reply in ('{"ok":false,"error":"cannot write PNG at /tmp/x/out.png"}\n',
+                      '{"ok":false,"error":"expected <in>\\t<out>"}\n',
+                      '{"ok":false,"error":"some Vision error"}\n',
+                      '{"ok":false}\n'):
+            with self.subTest(reply=reply):
+                error = self._raised(reply)
+                self.assertNotIsInstance(error, vision_matte.VisionMatteRejected)
+
+    def test_outages_stay_unavailable(self):
+        cases = {
+            "exited": FakeHelper(reply=""),
+            "unreadable": FakeHelper(reply="not json\n"),
+        }
+        for name, helper in cases.items():
+            with self.subTest(name), \
+                    mock.patch.object(vision_matte, "_helper", return_value=helper):
+                with self.assertRaises(vision_matte.VisionMatteUnavailable) as caught:
+                    vision_matte.remove_background(b"raw")
+                self.assertNotIsInstance(caught.exception, vision_matte.VisionMatteRejected)
+
+        hung = FakeHelper(hang=True)
+        with mock.patch.object(vision_matte, "_helper", return_value=hung), \
+                mock.patch.object(config, "VISION_MATTE_TIMEOUT", 0.05):
+            with self.assertRaises(vision_matte.VisionMatteUnavailable) as caught:
+                vision_matte.remove_background(b"raw")
+        self.assertNotIsInstance(caught.exception, vision_matte.VisionMatteRejected)
+
+        with mock.patch.object(vision_matte, "available", return_value=False):
+            with self.assertRaises(vision_matte.VisionMatteUnavailable) as caught:
+                vision_matte.remove_background(b"raw")
+        self.assertNotIsInstance(caught.exception, vision_matte.VisionMatteRejected)
+
+
 class ShutdownTests(unittest.TestCase):
     """The helper is a child of the server process. Nothing else reaps it, so
     without this it outlives every stop and every --reload with its model

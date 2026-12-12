@@ -11,10 +11,16 @@ request would pay it every time. This module owns that process. The helper uses
 the Swift-native Vision API, so it needs macOS 15+ to build and to run.
 
 Nothing here falls back to rembg, and since the service went Vision-only nothing
-above it does either: a failure is a failure, raised from here and answered as a
-503 by main.py. The service keeps rembg reachable by name (?mode=auto,
-matte="rembg") and one config edit away from being the default again -- see
-ROLLING BACK TO REMBG in config.py -- but it is never substituted in silently.
+above it does either: a failure is a failure, raised from here. The service
+keeps rembg reachable by name (?mode=auto, matte="rembg") and one config edit
+away from being the default again -- see ROLLING BACK TO REMBG in config.py --
+but it is never substituted in silently.
+
+Two kinds of failure, kept apart since api #167. The helper being down (it did
+not start, died, timed out, or failed on its own side) is VisionMatteUnavailable
+and main.py answers 503. The helper answering about this picture -- no subject
+in it, it could not load it -- is VisionMatteRejected: the service is fine and
+the same picture will get the same answer, so main.py does not answer 503 for it.
 """
 import json
 import os
@@ -30,9 +36,56 @@ class VisionMatteUnavailable(RuntimeError):
     """The Vision helper could not produce a matte.
 
     Its own class so main.py can answer 503 with the reason -- "not built",
-    "helper exited", "no foreground instances" are all actionable -- rather than
-    a bare 500. It is never caught as a cue to fall back to rembg.
+    "helper exited", "stopped answering" are all actionable -- rather than a
+    bare 500. It is never caught as a cue to fall back to rembg.
     """
+
+
+class VisionMatteRejected(VisionMatteUnavailable):
+    """The helper is up and answered, but cannot matte this picture.
+
+    Not an outage: a retry of the same picture gets the same reply, and the
+    helper serves the next request normally. On the beta these answered 503,
+    which the app shows as a spent provider quota (api #167).
+
+    A subclass, so a caller that only knows VisionMatteUnavailable still
+    answers as it always did rather than turning this into a bare 500. Callers
+    that know better catch this first. `reason` is a short code for the log
+    and the response, never the helper's text (which can hold a temp path).
+    """
+
+    def __init__(self, message: str, reason: str):
+        super().__init__(message)
+        self.reason = reason
+
+
+class VisionMatteNoSubject(VisionMatteRejected):
+    """Vision found no foreground subject in the picture.
+
+    The common case: a photo with nothing salient, or a flat image. A prompted
+    cutout can still find the named object without the matte.
+    """
+
+    def __init__(self, message: str):
+        super().__init__(message, "no_subject")
+
+
+def _rejection(error: str) -> VisionMatteRejected | None:
+    """The exception for an ok:false reply about the picture, or None.
+
+    Matched against vision_bench.swift's `--serve` loop. Only replies that are
+    about the input count: "cannot write PNG" is the helper failing on its own
+    temp output, and anything unrecognised (a Vision framework error, a bad
+    request line) is treated as the helper's problem, as it always was.
+    """
+    message = f"vision matte failed: {error}"
+    if error == "no foreground instances":
+        return VisionMatteNoSubject(message)
+    if error.startswith("cannot load "):
+        return VisionMatteRejected(message, "cannot_load")
+    if error == "unsupported cutout pixel format":
+        return VisionMatteRejected(message, "unsupported_pixel_format")
+    return None
 
 
 _process: subprocess.Popen | None = None
@@ -128,7 +181,9 @@ def shutdown() -> None:
 
 
 def remove_background(image_bytes: bytes) -> bytes:
-    """Whole-foreground cutout as RGBA PNG bytes. Raises if Vision cannot do it.
+    """Whole-foreground cutout as RGBA PNG bytes. Raises if Vision cannot do it:
+    VisionMatteRejected when the helper answered about this picture,
+    VisionMatteUnavailable for everything else.
 
     Vision reads from disk rather than a pipe: the helper needs a URL to pick up
     EXIF orientation (5.jpeg in the bench is stored rotated), and streaming bytes
@@ -179,7 +234,8 @@ def remove_background(image_bytes: bytes) -> bytes:
 
         result = _parse(reply, "reply")
         if not result.get("ok"):
-            raise VisionMatteUnavailable(f"vision matte failed: {result.get('error')}")
+            error = str(result.get("error"))
+            raise _rejection(error) or VisionMatteUnavailable(f"vision matte failed: {error}")
         with open(dst, "rb") as f:
             return f.read()
 
