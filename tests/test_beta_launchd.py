@@ -9,6 +9,7 @@ loaded or restarted on the machine running the tests.
 
 from __future__ import annotations
 
+import datetime
 import gzip
 import http.server
 import os
@@ -17,8 +18,10 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
+import time
 import unittest
 
 SCRIPTS = pathlib.Path(__file__).resolve().parent.parent / "scripts"
@@ -45,6 +48,12 @@ class RotateLogsTest(unittest.TestCase):
     def gz(self, name):
         with gzip.open(self.dir / name, "rt") as f:
             return f.read()
+
+    def touch_days_ago(self, path, days):
+        # From the epoch, not local wall time, which is an hour off across DST.
+        when = datetime.datetime.fromtimestamp(time.time() - days * 86400)
+        subprocess.run(["touch", "-t", when.strftime("%Y%m%d%H%M.%S"), str(path)],
+                       check=True)
 
     def test_rotates_only_logs_over_the_limit_in_place(self):
         big, small = self.dir / "image-service.log", self.dir / "tunnel-service.log"
@@ -94,6 +103,157 @@ class RotateLogsTest(unittest.TestCase):
         log.write_text(HEALTH * (MB // len(HEALTH) + 1) + failed + OTHER)
         self.rotate("--drop-health")
         self.assertEqual(self.gz("image-service.log.1.gz"), failed + OTHER)
+
+    def test_rotates_a_log_whose_generation_is_older_than_max_days(self):
+        log = self.dir / "chat-service.log"
+        log.write_text("short\n")
+        marker = self.dir / "chat-service.log.rotated-at"
+        # First run only plants the marker; too small and too new to rotate.
+        self.rotate()
+        self.assertTrue(marker.exists())
+        self.assertEqual(log.read_text(), "short\n")
+        self.touch_days_ago(marker, 40)
+        self.rotate()
+        self.assertEqual(log.read_text(), "")
+        self.assertEqual(self.gz("chat-service.log.1.gz"), "short\n")
+        self.assertLess(time.time() - marker.stat().st_mtime, 5)
+
+    def test_keeps_a_log_whose_generation_is_under_max_days(self):
+        log = self.dir / "image-service.log"
+        log.write_text("short\n")
+        self.rotate()
+        marker = self.dir / "image-service.log.rotated-at"
+        self.touch_days_ago(marker, 10)
+        self.rotate()
+        self.assertEqual(log.read_text(), "short\n")
+        self.assertFalse((self.dir / "image-service.log.1.gz").exists())
+
+    def test_purges_a_generation_older_than_purge_days(self):
+        log = self.dir / "voice-service.log"
+        log.write_text("x" * (MB + 1))
+        self.rotate()
+        gz = self.dir / "voice-service.log.1.gz"
+        self.assertTrue(gz.exists())
+        self.touch_days_ago(gz, 100)
+        log.write_text("tiny\n")
+        self.rotate()
+        self.assertFalse(gz.exists())
+        self.assertEqual(log.read_text(), "tiny\n")
+
+    def test_keeps_a_generation_under_purge_days(self):
+        log = self.dir / "text-service.log"
+        log.write_text("x" * (MB + 1))
+        self.rotate()
+        gz = self.dir / "text-service.log.1.gz"
+        self.touch_days_ago(gz, 10)
+        log.write_text("tiny\n")
+        self.rotate()
+        self.assertTrue(gz.exists())
+
+    # The 90-day bound (api #161, miranote-web #13): a rotated generation is
+    # dated from its oldest possible line, not from when it was rotated, and
+    # is deleted at the last daily run before that line turns --purge-days
+    # (90) old. Times are set with touch -t, which takes local time.
+    def age_days(self, path):
+        return (time.time() - path.stat().st_mtime) / 86400
+
+    def test_a_generation_is_dated_from_its_oldest_line_not_its_rotation(self):
+        log = self.dir / "chat-service.log"
+        marker = self.dir / "chat-service.log.rotated-at"
+        log.write_text("from 80 days ago on\n")
+        self.rotate()  # first sight of a new log: plants the marker
+        self.touch_days_ago(marker, 80)
+        self.rotate()
+        gz = self.dir / "chat-service.log.1.gz"
+        self.assertEqual(self.gz("chat-service.log.1.gz"), "from 80 days ago on\n")
+        self.assertAlmostEqual(self.age_days(gz), 80, delta=0.01)
+        self.assertLess(self.age_days(marker), 0.01)
+
+    def test_a_generation_whose_oldest_line_nears_purge_days_goes_in_the_same_run(self):
+        log = self.dir / "chat-service.log"
+        marker = self.dir / "chat-service.log.rotated-at"
+        log.write_text("from 89 days ago on\n")
+        self.rotate()
+        self.touch_days_ago(marker, 89)
+        self.rotate()
+        self.assertEqual(log.read_text(), "")
+        self.assertEqual(sorted(p.name for p in self.dir.glob("chat-service.log.*.gz")), [])
+
+    def test_purges_at_the_last_daily_run_before_purge_days(self):
+        log = self.dir / "voice-service.log"
+        log.write_text("x" * (MB + 1))
+        self.rotate()
+        gz = self.dir / "voice-service.log.1.gz"
+        # 87 days: two more daily runs before it turns 90.
+        self.touch_days_ago(gz, 87)
+        self.rotate()
+        self.assertTrue(gz.exists())
+        # 89 days and an hour: the next run, a day on, would find it past 90.
+        self.touch_days_ago(gz, 89 + 1 / 24)
+        self.rotate()
+        self.assertFalse(gz.exists())
+
+    def test_a_generation_older_than_its_log_file_is_purged_at_first_sight(self):
+        # Rotated before this version from an earlier file of the same name:
+        # nothing says how old its lines are.
+        gz = self.dir / "text-service.log.1.gz"
+        with gzip.open(gz, "wt") as f:
+            f.write("old\n")
+        self.touch_days_ago(gz, 10)
+        (self.dir / "text-service.log").write_text("new\n")
+        self.rotate()
+        self.assertFalse(gz.exists())
+        self.assertEqual((self.dir / "text-service.log").read_text(), "new\n")
+
+    def test_purges_a_generation_whose_log_is_gone(self):
+        # The hand-started servers' logs (chat.log, ...) may be deleted by
+        # hand; their rotated copies still hold lines.
+        gz = self.dir / "chat.log.1.gz"
+        with gzip.open(gz, "wt") as f:
+            f.write("old\n")
+        self.touch_days_ago(gz, 100)
+        self.rotate()
+        self.assertFalse(gz.exists())
+
+    @unittest.skipUnless(sys.platform == "darwin",
+                         "needs touch -t to move a file's birth time back, as APFS does")
+    def test_first_sight_dates_a_log_and_its_generations_from_its_birth(self):
+        # The beta's logs on the first run after this version: never rotated,
+        # written since the day each file was created.
+        old, mid = self.dir / "tunnel-service.log", self.dir / "chat-service.log"
+        old.write_text("since 92 days ago\n")
+        mid.write_text("since 40 days ago\n")
+        mid_gz = self.dir / "chat-service.log.1.gz"
+        with gzip.open(mid_gz, "wt") as f:
+            f.write("rotated by size before this version\n")
+        self.touch_days_ago(old, 92)
+        self.touch_days_ago(mid, 40)
+        self.rotate()
+        self.assertEqual(old.read_text(), "")
+        self.assertEqual(sorted(p.name for p in self.dir.glob("tunnel-service.log.*.gz")), [])
+        self.assertEqual(mid.read_text(), "")
+        self.assertEqual(self.gz("chat-service.log.1.gz"), "since 40 days ago\n")
+        self.assertAlmostEqual(self.age_days(self.dir / "chat-service.log.1.gz"), 40, delta=0.01)
+        self.assertAlmostEqual(self.age_days(self.dir / "chat-service.log.2.gz"), 40, delta=0.01)
+
+    def test_an_empty_log_is_not_rotated_by_age(self):
+        log = self.dir / "watchdog.log"
+        marker = self.dir / "watchdog.log.rotated-at"
+        log.write_text("")
+        self.rotate()
+        self.touch_days_ago(marker, 40)
+        self.rotate()
+        self.assertFalse((self.dir / "watchdog.log.1.gz").exists())
+        self.assertLess(self.age_days(marker), 0.01)
+
+    def test_max_days_must_leave_purge_days_a_day(self):
+        (self.dir / "chat-service.log").write_text("x\n")
+        for args in (["--max-days", "89"], ["--max-days", "x"], ["--purge-days", "0"]):
+            run = subprocess.run(
+                [BASH, str(LAUNCHD / "rotate_logs.sh"), str(self.dir), *args],
+                capture_output=True, text=True)
+            self.assertEqual(run.returncode, 2, args)
+        self.assertEqual((self.dir / "chat-service.log").read_text(), "x\n")
 
     def test_drop_health_keeps_the_lines_of_a_log_with_a_nul_byte(self):
         # A NUL near the start (a truncated log's hole begins there) makes
