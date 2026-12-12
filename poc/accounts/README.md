@@ -9,7 +9,10 @@ tokens (section 3). Step 3: entitlement, the AI usage ledger and its caps
 Step 5: subscription sync from the app and App Store Server Notifications
 V2 (section 5). Step 6: account deletion, the purge and retention jobs
 (section 7). Step 8: tier 2 taste events and their switch (section 4.2),
-off unless `TASTE_EVENTS_ENABLED=1`.
+off unless `TASTE_EVENTS_ENABLED=1`. Collaboration v0 (api #173): the
+`shared_*` tables of the [collaboration design](https://github.com/MiraNote-AI/.github/issues/40#issuecomment-7521404752)
+(MiraNote-AI/.github#40), section 4.1, in migration `0006` and
+`sharing_models.py`; the `/shared/*` routes come in later steps.
 
 Stack: FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 17.
 Only standard Postgres, written for a transaction-mode pooler (no statement
@@ -24,6 +27,17 @@ cache, no session-level `SET`), so Neon's pooled URL works as is.
 | `ai_usage` | one row per AI request; the only source of quotas |
 | `app_attest_keys` | App Attest device keys, not linked to a user |
 | `taste_events` | tier 2: the user's choices, never content (Taste events below) |
+| `shared_profiles` | sharing: the display name other members see (1-40 characters); `suspended_at` for moderation |
+| `shared_collections` | sharing: one shared collection (id made by the app), its owner, title (1-80) and last change number |
+| `shared_members` | sharing: who is in a collection, as `owner`, `editor`, `viewer` or `removed` |
+| `shared_links` | sharing: invite links (`editor` or `viewer`); the token is rebuilt from the id, never stored |
+| `shared_pages` | sharing: a copy of a page in a collection, `own` or made `together`, with its version |
+| `shared_assets` | sharing: one row per file in R2 (photo, sticker, backdrop, audio, page snapshot) |
+| `shared_changes` | sharing: the change feed the app syncs from; ids only, no content |
+| `shared_presence` | sharing: who is editing a page made together, until when |
+| `shared_reports` | sharing: reports of a page or a person (App Review 1.2) |
+| `shared_blocks` | sharing: who blocked whom |
+| `shared_asset_deletions` | sharing: R2 deletes still to do, retried hourly |
 
 ## Setup
 
@@ -121,8 +135,10 @@ Settings (`.env`, optional; without them deletion answers 503 as above):
 ## Data retention
 
 For the privacy policy (design 7.2). Journal pages, photos, stickers,
-audio, mood and the life profile are never on this server. The purge and
-retention jobs are the same hourly pass (`purge.py`).
+audio, mood and the life profile are never on this server, except the
+pages a user adds to a shared collection: a copy of each such page and its
+files is kept as in the `shared_*` rows below (collaboration design, section
+9.4). The purge and retention jobs are the same hourly pass (`purge.py`).
 
 | data | while the account exists | after deletion | kept for | why |
 |---|---|---|---|---|
@@ -136,11 +152,25 @@ retention jobs are the same hourly pass (`purge.py`).
 | Apple tokens from the deletion code | never stored | revoked in the request | -- | Apple's revoke requirement |
 | Application logs (user id, request id; never content) | | not rewritten | 30 days | debugging |
 | Backups | | not rewritten | Neon restore window (6 h on Free, 7 days on Launch) + nightly `pg_dump` in R2, 30 days | recovery |
+| `shared_*` rows (pages, members, links, profiles) | kept | deleted at once by the request or within the hourly pass | -- | sharing |
+| Shared files (R2) | kept | queued, then deleted in the hourly pass | -- | sharing |
+| `shared_changes` (ids only, no content) | kept 30 days | | 30 days | sync |
+| `shared_reports` | kept | user ids set to null | 1 year | safety review, legal holds |
 
 So deleted data is gone from every copy within 30 days of the purge. The
-last two rows rely on host jobs that are not in this repo yet (design
-9, steps 11-12: the log deletion job, the nightly `pg_dump` and the R2
-30-day lifecycle rule); the policy can state them only once those run.
+last two accounts rows rely on host jobs that are not in this repo yet
+(design 9, steps 11-12: the log deletion job, the nightly `pg_dump` and the
+R2 30-day lifecycle rule); the policy can state them only once those run.
+
+The four `shared_*` rows are sharing as designed (collaboration design 9.1
+and 9.4). Only the tables exist so far (api #173). The foreign keys already
+take a deleted account's profile, memberships, blocks and presence, and
+null its id on links and reports. Not built yet: the routes, the sharing
+purge (api #177: it deletes the account's pages and files and passes its
+collections on) and the 30-day prune of `shared_changes`. Until #177 lands,
+an account that owns a collection or wrote a shared page or file cannot be
+purged, and the pass that tries fails as a whole (`tests/test_delete.py`).
+The policy can state these rows only once those run.
 
 ## Taste events
 

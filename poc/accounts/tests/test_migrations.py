@@ -1,5 +1,5 @@
-"""Alembic up and down against real Postgres, and models.py kept in step
-with the migrations."""
+"""Alembic up and down against real Postgres, and models.py and
+sharing_models.py kept in step with the migrations."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ from sqlalchemy.pool import NullPool
 
 import db
 import models
-from tests.conftest import TABLES, TEST_URL, run_sql
+import sharing_models  # noqa: F401 -- puts the shared_* tables on models.Base.metadata
+from tests.conftest import ACCOUNTS_TABLES, SHARING_TABLES, TABLES, TEST_URL, run_sql
 
 
 def _tables():
@@ -23,9 +24,9 @@ def _tables():
     return {r[0] for r in rows}
 
 
-def test_upgrade_creates_exactly_the_tier1_and_tier2_tables(migrated):
+def test_upgrade_creates_exactly_the_accounts_and_sharing_tables(migrated):
     assert _tables() == set(TABLES) | {"alembic_version"}
-    assert run_sql("SELECT version_num FROM alembic_version") == [("0005",)]
+    assert run_sql("SELECT version_num FROM alembic_version") == [("0006",)]
 
 
 def test_downgrade_to_base_drops_everything_and_upgrade_restores_it(migrated):
@@ -35,6 +36,25 @@ def test_downgrade_to_base_drops_everything_and_upgrade_restores_it(migrated):
 
     command.upgrade(migrated, "head")
     assert _tables() == set(TABLES) | {"alembic_version"}
+
+
+def test_downgrade_one_step_drops_only_the_sharing_tables_and_keeps_accounts_rows(migrated):
+    # 0006 on a database that already holds accounts: down one step and up
+    # again, as an operator would roll it back on Neon.
+    user = run_sql("INSERT INTO users (apple_sub, apple_team_id) VALUES ('mig-1', 'T') RETURNING id")[0][0]
+    try:
+        command.downgrade(migrated, "-1")
+        assert _tables() == set(ACCOUNTS_TABLES) | {"alembic_version"}
+        assert run_sql("SELECT version_num FROM alembic_version") == [("0005",)]
+        assert run_sql("SELECT id FROM users") == [(user,)]
+
+        command.upgrade(migrated, "head")
+        assert _tables() == set(TABLES) | {"alembic_version"}
+        assert run_sql("SELECT version_num FROM alembic_version") == [("0006",)]
+        assert run_sql("SELECT id FROM users") == [(user,)]
+    finally:
+        command.upgrade(migrated, "head")
+        run_sql("DELETE FROM users WHERE id = :u", u=user)
 
 
 def _plan(sql):
@@ -58,7 +78,9 @@ def _plan(sql):
 
 # Queries that run across every user, and the index each one needs: the
 # cost kill switch (design 6.3), revoking one sign-in (3.2), and the two
-# deletes of taste events: retention and the switch turned off (4.2).
+# deletes of taste events: retention and the switch turned off (4.2). Then
+# the four indexes of the collaboration design 4.1: a user's collections
+# (sync), a collection's pages, a user's storage quota, a page's files.
 _INDEXED_QUERIES = [
     (
         "cost kill switch",
@@ -82,6 +104,27 @@ _INDEXED_QUERIES = [
         "DELETE FROM taste_events WHERE user_id = '00000000-0000-0000-0000-000000000003'",
         "ix_taste_events_user_id",
     ),
+    (
+        "a user's shared collections",
+        "SELECT collection_id, role FROM shared_members WHERE user_id = '00000000-0000-0000-0000-000000000004'",
+        "ix_shared_members_user_id",
+    ),
+    (
+        "a collection's pages",
+        "SELECT id, version FROM shared_pages WHERE collection_id = '00000000-0000-0000-0000-000000000005'",
+        "ix_shared_pages_collection_id",
+    ),
+    (
+        "shared storage quota",
+        "SELECT sum(byte_size) FROM shared_assets WHERE uploader_id = '00000000-0000-0000-0000-000000000006'",
+        "ix_shared_assets_uploader_id",
+    ),
+    (
+        "a page's files",
+        "UPDATE shared_assets SET unreferenced_since = now() "
+        "WHERE page_id = '00000000-0000-0000-0000-000000000007'",
+        "ix_shared_assets_page_id",
+    ),
 ]
 
 
@@ -101,6 +144,20 @@ def test_every_id_is_uuid_and_every_time_is_timestamptz(migrated):
             assert data_type == "timestamp with time zone", (table, column)
         if column in ("id", "user_id", "family_id", "request_id"):
             assert data_type == "uuid", (table, column)
+
+
+def test_every_sharing_id_is_uuid_and_every_sharing_time_is_timestamptz(migrated):
+    rows = run_sql(
+        "SELECT table_name, column_name, data_type FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name LIKE 'shared\\_%'"
+    )
+    assert {r[0] for r in rows} == set(SHARING_TABLES)
+    times = ("at", "until", "unreferenced_since", "memory_date")
+    for table, column, data_type in rows:
+        if column == "id" or column.endswith("_id") or column in ("created_by", "updated_by"):
+            assert data_type == "uuid", (table, column)
+        if column.endswith("_at") or column in times:
+            assert data_type == "timestamp with time zone", (table, column)
 
 
 def test_models_match_the_migrations(migrated):
