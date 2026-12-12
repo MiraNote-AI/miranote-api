@@ -169,8 +169,9 @@ null its id on links and reports. Not built yet: the routes, the sharing
 purge (api #177: it deletes the account's pages and files and passes its
 collections on) and the 30-day prune of `shared_changes`. Until #177 lands,
 an account that owns a collection or wrote a shared page or file cannot be
-purged, and the pass that tries fails as a whole (`tests/test_delete.py`).
-The policy can state these rows only once those run.
+purged: the hourly pass that tries fails as a whole, and signing in again
+with its Apple ID fails (`tests/test_delete.py`). The policy can state these
+rows only once those run.
 
 ## Taste events
 

@@ -351,6 +351,16 @@ def test_the_first_purge_pass_runs_a_minute_after_start_then_hourly(monkeypatch)
 # --- The purge and the sharing tables (api #173) ------------------------------
 
 
+# No cascade from shared_collections.owner_id, shared_pages.author_id or
+# shared_assets.uploader_id: the sharing purge (api #177) handles them first.
+GAP_177 = pytest.mark.xfail(
+    strict=True,
+    raises=IntegrityError,
+    reason="known gap until the sharing purge (api #177): no cascade from shared_collections.owner_id, "
+    "shared_pages.author_id or shared_assets.uploader_id",
+)
+
+
 def mark_deleted(user_id):
     run_sql("UPDATE users SET deletion_requested_at = now() WHERE id = :u", u=user_id)
 
@@ -391,12 +401,7 @@ def test_purge_deletes_a_user_who_owns_no_shared_rows(clean_db):
     assert set(run_purge().values()) == {0}
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=IntegrityError,
-    reason="known gap until the sharing purge (api #177): no cascade from shared_collections.owner_id, "
-    "shared_pages.author_id or shared_assets.uploader_id",
-)
+@GAP_177
 @pytest.mark.parametrize("holds", ["owner_id", "author_id", "uploader_id"])
 def test_purge_deletes_a_user_who_owns_a_collection_or_wrote_a_page_or_file(clean_db, holds):
     """Today the purge's delete of such a user fails on that key, and the
@@ -416,3 +421,15 @@ def test_purge_deletes_a_user_who_owns_a_collection_or_wrote_a_page_or_file(clea
 
     assert run_purge()["users"] == 2
     assert count_rows("users", "deletion_requested_at IS NOT NULL") == 0
+
+
+@GAP_177
+def test_signing_in_again_purges_a_deleted_account_that_owns_a_collection(client, fake_apple):
+    # Signing in again purges the old account first (auth.py) with the same
+    # delete, so until api #177 it fails too: a 500 on every sign-in.
+    old = sign_in(client, fake_apple.token()).json()
+    add_collection(uuid.UUID(old["user_id"]))
+    assert delete_me(client, old["access_token"]).status_code == 200
+
+    new = sign_in(client, fake_apple.token())
+    assert new.status_code == 200 and new.json()["user_id"] != old["user_id"]
