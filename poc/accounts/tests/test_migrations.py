@@ -80,7 +80,10 @@ def _plan(sql):
 # cost kill switch (design 6.3), revoking one sign-in (3.2), and the two
 # deletes of taste events: retention and the switch turned off (4.2). Then
 # the four indexes of the collaboration design 4.1: a user's collections
-# (sync), a collection's pages, a user's storage quota, a page's files.
+# (sync), a collection's pages, a user's storage quota, a page's files; and
+# the two 0006 adds: the collections a user owns (route 3's count, the
+# foreign key check on every delete from users, the sharing purge) and a
+# collection's files (the collection-delete cascade, queueing R2 deletes).
 _INDEXED_QUERIES = [
     (
         "cost kill switch",
@@ -124,6 +127,16 @@ _INDEXED_QUERIES = [
         "UPDATE shared_assets SET unreferenced_since = now() "
         "WHERE page_id = '00000000-0000-0000-0000-000000000007'",
         "ix_shared_assets_page_id",
+    ),
+    (
+        "the collections a user owns",
+        "SELECT count(*) FROM shared_collections WHERE owner_id = '00000000-0000-0000-0000-000000000008'",
+        "ix_shared_collections_owner_id",
+    ),
+    (
+        "a collection's files",
+        "SELECT id FROM shared_assets WHERE collection_id = '00000000-0000-0000-0000-000000000009'",
+        "ix_shared_assets_collection_id",
     ),
 ]
 

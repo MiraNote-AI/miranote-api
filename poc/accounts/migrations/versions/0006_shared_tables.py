@@ -94,6 +94,9 @@ def upgrade() -> None:
         sa.Column("updated_at", TS, nullable=False, server_default=NOW),
         sa.CheckConstraint("char_length(title) BETWEEN 1 AND 80", name="ck_shared_collections_title"),
     )
+    # Not in design 4.1: the foreign key check on every delete from users,
+    # a user's owned-collection count (route 3) and the sharing purge.
+    op.create_index("ix_shared_collections_owner_id", "shared_collections", ["owner_id"])
 
     op.create_table(
         "shared_members",
@@ -165,6 +168,9 @@ def upgrade() -> None:
     )
     op.create_index("ix_shared_assets_uploader_id", "shared_assets", ["uploader_id"])
     op.create_index("ix_shared_assets_page_id", "shared_assets", ["page_id"])
+    # Not in design 4.1: the collection-delete cascade, and listing a deleted
+    # collection's files to queue their R2 deletes.
+    op.create_index("ix_shared_assets_collection_id", "shared_assets", ["collection_id"])
 
     # The change feed: ids only, no content; pruned after 30 days.
     op.create_table(

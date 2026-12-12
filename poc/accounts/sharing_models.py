@@ -53,7 +53,9 @@ class SharedCollection(Base):
     # Client-made.
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
     # No cascade: the sharing purge (api #177) passes ownership on first.
-    owner_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("users.id"), nullable=False)
+    owner_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id"), nullable=False, index=True
+    )
     title: Mapped[str] = mapped_column(Text, nullable=False)
     cover_page_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True)
     # The last change number in this collection.
@@ -135,7 +137,9 @@ class SharedAsset(Base):
 
     # Client-made.
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True)
-    collection_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), _collection_fk(), nullable=False)
+    collection_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), _collection_fk(), nullable=False, index=True
+    )
     # No foreign key: a file is registered before its page is saved.
     page_id: Mapped[Optional[uuid.UUID]] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
     # No cascade: the storage quota, and the sharing purge (api #177).
