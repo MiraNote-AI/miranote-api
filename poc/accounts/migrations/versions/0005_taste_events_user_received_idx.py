@@ -6,8 +6,8 @@ user in the last 24 h. Without this index it falls back to a sequential
 scan of the whole table once it grows past the planner's row-count
 threshold for ix_taste_events_user_id alone.
 
-Revision ID: 0004
-Revises: 0003
+Revision ID: 0005
+Revises: 0004
 Create Date: 2026-12-10
 """
 
@@ -15,8 +15,8 @@ from __future__ import annotations
 
 from alembic import op
 
-revision = "0004"
-down_revision = "0003"
+revision = "0005"
+down_revision = "0004"
 branch_labels = None
 depends_on = None
 
