@@ -13,11 +13,14 @@ API and every environment variable; this file is only the order of steps.
   quality, not an outage.
 - About 4.4 GB of model weights on disk (`~/.cache/huggingface`), downloaded
   once on first start.
-- Memory: the Python process peaks around 800 MB RSS; the model itself lives
-  in unified GPU memory, about 3.5 GB in fp16 on MPS. Measured on a 32 GB
-  Mac next to the five beta backends. On an 8 GB Mac this does not fit next
-  to the other backends; keep the service on Jason's Mac, or run it alone
-  on a machine of its own, until a GPU host is chosen.
+- Memory: 6.4 GB physical footprint while warm (6.6 GB peak), of which
+  5.5 GB is unified GPU memory holding the model; `/health` reports only
+  the CPU-side RSS, so its `rss_mb` understates this. Measured 2026-12-12
+  with `footprint -p <pid>` on a 32 GB Mac next to the five beta backends.
+  An 8 GB Mac cannot hold this: macOS alone uses about 3 GB, so the model
+  would live in swap and every request would page it back in. Keep the
+  service on Jason's Mac, or run it alone on a 16 GB or larger machine,
+  until a GPU host is chosen.
 - Latency: a 10 s clip answers in about 2.5 s without context and about
   5 s with hotwords and history (two decodes), on an M-series GPU.
 
