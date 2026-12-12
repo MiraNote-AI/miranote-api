@@ -11,17 +11,19 @@ from threading import Lock
 from typing import Any, Dict, Literal, Optional, Tuple
 
 import whisper
-from fastapi import FastAPI, UploadFile, File, Query, HTTPException
+from fastapi import BackgroundTasks, FastAPI, UploadFile, File, Form, Query, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from dotenv import load_dotenv
 
 import ai_auth
 from openai import OpenAI
+from funasr_client import FunAsrError, health as funasr_health, transcribe as funasr_transcribe
 from yanyi_client import YanYiError, health as yanyi_health, transcribe as yanyi_transcribe
 import emotion
 from emotion import analyze_emotion
 import correction
+import user_context
 from correction import CORRECTION_PROMPT
 
 load_dotenv()
@@ -30,11 +32,12 @@ load_dotenv()
 WHISPER_MODEL = os.getenv("WHISPER_MODEL", "medium")
 
 # Which engine answers /transcribe. "whisper" runs the local model; "yanyi"
-# calls the hosted YanYi API. Deliberately a restart-time choice rather than a
+# calls the hosted YanYi API; "funasr" calls our self-hosted Qwen3-ASR
+# service (poc/stt-funasr) and falls back to local Whisper when it cannot answer. Deliberately a restart-time choice rather than a
 # per-request one: the two engines have different operational costs, and the
 # point of selecting one is that the other stops being paid for.
 TRANSCRIBE_ENGINE = os.getenv("TRANSCRIBE_ENGINE", "whisper").strip().lower()
-ENGINES = ("whisper", "yanyi")
+ENGINES = ("whisper", "yanyi", "funasr")
 if TRANSCRIBE_ENGINE not in ENGINES:
     raise ValueError(
         f"TRANSCRIBE_ENGINE must be one of {ENGINES}, got {TRANSCRIBE_ENGINE!r}. "
@@ -52,6 +55,18 @@ if TRANSCRIBE_ENGINE == "yanyi" and not YANYI_API_KEY:
         "TRANSCRIBE_ENGINE=yanyi needs YANYI_API_KEY. Without it every "
         "transcription would fail with 401 one caller at a time."
     )
+
+# Self-hosted STT service (Qwen3-ASR), reached over loopback (same Mac as this backend).
+# The service can be stopped, so the timeout is short: a failed call hands
+# the request to Whisper, which needs the rest of the client's 110s budget.
+STT_FUNASR_URL = os.getenv("STT_FUNASR_URL", "http://127.0.0.1:8790").strip()
+STT_FUNASR_TOKEN = os.getenv("STT_FUNASR_TOKEN", "")
+STT_FUNASR_TIMEOUT = float(os.getenv("STT_FUNASR_TIMEOUT", "25"))
+if TRANSCRIBE_ENGINE == "funasr" and not (STT_FUNASR_URL and STT_FUNASR_TOKEN):
+    raise ValueError(
+        "TRANSCRIBE_ENGINE=funasr needs STT_FUNASR_URL and STT_FUNASR_TOKEN."
+    )
+_funasr_status = "unconfigured"       # reported by /health; "ok" or "unreachable"
 
 # What the startup probe found, reported by /health next to the LLM status.
 YANYI_UNCONFIGURED = "unconfigured"   # a different engine is selected
@@ -110,14 +125,14 @@ def _mean_logprob(result: Dict[str, Any]) -> float:
     return sum(scores) / len(scores)
 
 
-def _transcribe_picking_language(tmp_path: str) -> Dict[str, Any]:
+def _transcribe_picking_language(tmp_path: str, **extra: Any) -> Dict[str, Any]:
     """Closed-set selection behind `lang=auto`: decode the clip as zh and
     as en, keep whichever Whisper itself scored higher. Open-set detection
     stays off (it misfires on short clips -- the original reason it was
     disabled); a two-way choice cannot wander off to a third language."""
     model = get_whisper_model()
     candidates = [
-        model.transcribe(tmp_path, language=candidate, verbose=False)
+        model.transcribe(tmp_path, language=candidate, verbose=False, **extra)
         for candidate in ("zh", "en")
     ]
     return max(candidates, key=_mean_logprob)
@@ -230,6 +245,24 @@ def _check_yanyi() -> None:
     print(f"[voice] YanYi ready at {YANYI_API_URL} (mode={YANYI_MODE})")
 
 
+def _check_funasr() -> None:
+    """Probe the Fun-ASR service so /health shows a dead PC. Never raises: the
+    fallback to Whisper means a down PC is degraded service, not an outage."""
+    global _funasr_status
+    if TRANSCRIBE_ENGINE != "funasr":
+        _funasr_status = "unconfigured"
+        return
+    try:
+        ok = funasr_health(base_url=STT_FUNASR_URL)
+    except Exception as error:  # noqa: BLE001
+        ok = False
+        print(f"[voice] FUN-ASR SERVICE IS NOT ANSWERING ({str(error)[:200]}); "
+              "requests will fall back to local Whisper.")
+    _funasr_status = "ok" if ok else "unreachable"
+    if ok:
+        print(f"[voice] Fun-ASR service ready at {STT_FUNASR_URL}")
+
+
 def _preload_models() -> None:
     """Load what this engine needs, then probe the services it depends on.
 
@@ -239,10 +272,13 @@ def _preload_models() -> None:
     """
     # Whisper's weights are the cost TRANSCRIBE_ENGINE=yanyi exists to avoid.
     # Preloading them on that path would leave the memory on the host anyway.
-    if TRANSCRIBE_ENGINE == "whisper":
+    # The funasr engine preloads it too: it is the fallback, and a cold load
+    # takes about a minute, which is exactly when the PC is down.
+    if TRANSCRIBE_ENGINE in ("whisper", "funasr"):
         get_whisper_model()
     emotion.preload()
     _check_yanyi()
+    _check_funasr()
     _check_llm()
 
 
@@ -276,6 +312,10 @@ app = FastAPI(title="MiraNote Voice-to-Text", version="0.1.0", lifespan=lifespan
 # correct=false call stays uncapped as in design 2. TRANSCRIBE_ENGINE is a
 # restart-time choice, so `applies` reads the module constant for it, but
 # `correct` is per-request, so `applies` reads that off the request.
+# The self-hosted funasr engine reserves like Whisper: any call can fall back
+# to Whisper and its paid `correct` pass, which is known only once the handler
+# ran, so the handler hands the unit back when the service answered. A beta
+# call reserves only while METER_BETA_TOKENS is on; off, it has no ticket.
 ai_auth.install(app, metered={
     "/transcribe": ai_auth.Metered(
         "transcribe", model=YANYI_MODE,
@@ -366,6 +406,8 @@ async def _transcribe_with_yanyi(tmp_path: str, filename: Optional[str]) -> Dict
 
 @app.post("/transcribe")
 async def transcribe(
+    request: Request,
+    background_tasks: BackgroundTasks,
     file: UploadFile = File(..., description="Audio file (mp3, wav, flac, m4a, ogg, webm)"),
     correct: bool = Query(True, description="Apply AI correction after Whisper transcription"),
     lang: Literal["zh", "en", "auto"] = Query(
@@ -385,6 +427,14 @@ async def transcribe(
         True,
         description="Run acoustic emotion classifier on the audio (adds ~1 sec).",
     ),
+    context: Optional[str] = Form(
+        None,
+        description=(
+            "Optional per-user context, a JSON string "
+            '{"hotwords": [str], "corrections": [{"from": str, "to": str}]}. '
+            "Used for this request only; never stored or logged. See README."
+        ),
+    ),
 ):
     """
     Voice-to-text endpoint.
@@ -395,8 +445,14 @@ async def transcribe(
       AI-corrected version; `correct` and `lang` apply to that engine only,
       since YanYi takes neither and returns a finished transcript
     """
+    try:
+        user_ctx = user_context.parse_context(context)
+    except user_context.ContextError as error:
+        raise HTTPException(status_code=400, detail=f"Bad context field: {error}")
     raw_bytes = await file.read()
-    print(f"/transcribe: filename={file.filename!r} size={len(raw_bytes)} bytes")
+    # Counts only: the context holds the user's names and vocabulary.
+    print(f"/transcribe: filename={file.filename!r} size={len(raw_bytes)} bytes "
+          f"context[{user_ctx.counts()}]")
     # MediaRecorder can emit empty/headers-only blobs if the user stops before
     # any audio chunks arrive. ffmpeg then fails to parse the container and
     # Whisper bubbles a 500. Cheap pre-check turns this into a clean 422.
@@ -419,8 +475,45 @@ async def transcribe(
         correction_status = "skipped"
         truncated: Optional[bool] = None
 
-        if TRANSCRIBE_ENGINE == "yanyi":
-            engine = "yanyi"
+        engine = TRANSCRIBE_ENGINE
+        fallback_from: Optional[str] = None
+        raw_text = ""
+        clean_text: Optional[str] = None
+        language = "unknown"
+        segments: list = []
+
+        if engine == "funasr":
+            try:
+                payload = await asyncio.to_thread(
+                    funasr_transcribe,
+                    tmp_path,
+                    base_url=STT_FUNASR_URL,
+                    token=STT_FUNASR_TOKEN,
+                    timeout=STT_FUNASR_TIMEOUT,
+                    hotwords=user_ctx.asr_hotwords(user_context.MAX_HOTWORDS),
+                    history=user_ctx.history,
+                )
+                raw_text = payload["text"]
+                clean_text = payload.get("clean")
+            except Exception as error:  # noqa: BLE001 -- never fail the user's request
+                # Timeout, refused, bad token, 5xx, garbage body: all the same
+                # to the user. Log it and let local Whisper answer.
+                print(f"[voice] Fun-ASR failed on {file.filename!r}, falling back "
+                      f"to Whisper: {type(error).__name__}: {str(error)[:200]}")
+                fallback_from = "funasr"
+                engine = "whisper"
+            else:
+                # Answered without a paid call: hand back the unit the gate
+                # reserved in case this fell back to Whisper's paid `correct`
+                # pass. Settled after the response, like the gate's own. None
+                # when nothing was reserved (correct=false, or a beta call
+                # while METER_BETA_TOKENS is off). Outside the try, so a fault
+                # here is never mistaken for the service failing.
+                ticket = ai_auth.take_ticket(request)
+                if ticket is not None:
+                    background_tasks.add_task(ticket.settle, False)
+
+        if engine == "yanyi":
             payload = await _transcribe_with_yanyi(tmp_path, file.filename)
             raw_text = payload.get("text") or ""
             truncated = payload.get("truncated")
@@ -428,16 +521,22 @@ async def transcribe(
             # no language, and running the LLM corrector on top would trade
             # the whole reason for choosing it -- a measured 1.4s round trip
             # against a corrector whose worst case is about 60s.
-            language = "unknown"
-            segments: list = []
-        else:
-            engine = "whisper"
+        elif engine == "whisper":
             try:
+                # Whisper has no hotword list; the closest thing is a short
+                # initial_prompt. Passed only when there is context, so a
+                # request without one decodes exactly as before.
+                extra: Dict[str, Any] = {}
+                if user_ctx.whisper_prompt():
+                    extra["initial_prompt"] = user_ctx.whisper_prompt()
                 if lang == "auto":
-                    result = await asyncio.to_thread(_transcribe_picking_language, tmp_path)
+                    result = await asyncio.to_thread(
+                        _transcribe_picking_language, tmp_path, **extra
+                    )
                 else:
                     result = await asyncio.to_thread(
-                        get_whisper_model().transcribe, tmp_path, language=lang, verbose=False
+                        get_whisper_model().transcribe, tmp_path,
+                        language=lang, verbose=False, **extra
                     )
                 result = drop_no_speech_segments(result)
             except Exception as e:
@@ -460,8 +559,13 @@ async def transcribe(
                 for seg in result.get("segments", [])
             ]
 
-            if correct and raw_text.strip():
-                corrected_text, correction_status = await correct_with_ai(raw_text)
+        # Only Whisper's output goes through the LLM correction pass. The
+        # self-hosted service's text is final: the same correction on top of it
+        # was measured worse (debug/stt-eval/loop3/RESULT.md: real-voice MER
+        # 3.98 -> 6.21, 10 hallucinated terms), so corrected_text stays null
+        # and clients show raw_text.
+        if engine == "whisper" and correct and raw_text.strip():
+            corrected_text, correction_status = await correct_with_ai(raw_text)
 
         emotion_result: Optional[Dict[str, Any]] = None
         emotion_status = "skipped"
@@ -475,8 +579,10 @@ async def transcribe(
 
         return {
             "engine": engine,
+            "fallback_from": fallback_from,
             "language": language,
             "raw_text": raw_text,
+            "clean_text": clean_text,
             "truncated": truncated,
             "corrected_text": corrected_text,
             "correction_status": correction_status,
@@ -521,6 +627,7 @@ async def health():
         "status": "ok",
         "engine": TRANSCRIBE_ENGINE,
         "yanyi": _yanyi_status,
+        "funasr": _funasr_status,
         "whisper_model": WHISPER_MODEL,
         "llm_model": LLM_MODEL if llm else None,
         "llm": _llm_status,
