@@ -48,7 +48,7 @@ def fake_llm(monkeypatch):
 
 
 @pytest.fixture
-def client(fake_llm):
+def client(fake_llm, monkeypatch):
     """FastAPI TestClient with the FakeOpenAI already installed.
 
     main.py is loaded via importlib because the POC directory name
@@ -68,6 +68,13 @@ def client(fake_llm):
     import beta_auth
 
     beta_auth._limiter._hits.clear()
+    # /expand, /polish and /rewrite are metered as `expand`; the beta token
+    # now reserves against the accounts service too (api #41), so these
+    # tests need a stand-in for it.
+    from fake_accounts import FakeAccounts
+
+    FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
     main_path = Path(__file__).parent.parent / "main.py"
     spec = importlib.util.spec_from_file_location("text_clean_expand_main", main_path)

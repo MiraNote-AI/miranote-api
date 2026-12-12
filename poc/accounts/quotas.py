@@ -53,8 +53,9 @@ _IMAGES = ("image_generate", "image_edit")
 # (plan, environment) -> feature -> cap. Starting values from design 2.
 # A Sandbox entitlement (App Review, TestFlight: Plus for free) has its own,
 # lower caps on every feature so public testers cannot run up a real bill
-# (5.2). /mood is metered only for signed-in callers here; signed-out
-# /mood waits for App Attest (6.5).
+# (5.2). /mood here is a signed-in user's plan cap; a signed-out (beta
+# token) call is metered too while METER_BETA_TOKENS is on, against the
+# beta token's own daily cap instead (api #41, budget.py).
 _FREE_CAPS = {
     "chat": Cap(5, DAY, ("chat",)),
     "expand": Cap(10, DAY, ("expand",)),
@@ -62,6 +63,9 @@ _FREE_CAPS = {
     "image_edit": Cap(2, MONTH, ("image_edit",)),
     "photo_push": Cap(1, WEEK, ("photo_push",)),
     "mood": Cap(30, DAY, ("mood",)),
+    "describe": Cap(20, DAY, ("describe",)),
+    "collections_round": Cap(5, DAY, ("collections_round",)),
+    "transcribe": Cap(20, DAY, ("transcribe",)),
 }
 _PLUS_CAPS = {
     "chat": Cap(200, DAY, ("chat",)),
@@ -70,6 +74,9 @@ _PLUS_CAPS = {
     "image_edit": Cap(100, MONTH, _IMAGES),
     "photo_push": Cap(1, DAY, ("photo_push",)),
     "mood": Cap(30, DAY, ("mood",)),
+    "describe": Cap(300, DAY, ("describe",)),
+    "collections_round": Cap(50, DAY, ("collections_round",)),
+    "transcribe": Cap(300, DAY, ("transcribe",)),
 }
 _SANDBOX_PLUS_CAPS = {
     "chat": Cap(30, DAY, ("chat",)),
@@ -78,6 +85,9 @@ _SANDBOX_PLUS_CAPS = {
     "image_edit": Cap(10, MONTH, _IMAGES),
     "photo_push": Cap(1, WEEK, ("photo_push",)),
     "mood": Cap(30, DAY, ("mood",)),
+    "describe": Cap(30, DAY, ("describe",)),
+    "collections_round": Cap(10, DAY, ("collections_round",)),
+    "transcribe": Cap(30, DAY, ("transcribe",)),
 }
 CAPS: Dict[Tuple[str, str], Dict[str, Cap]] = {
     (FREE, "Production"): _FREE_CAPS,

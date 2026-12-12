@@ -16,14 +16,19 @@ Replaces beta_auth.install on every AI service. A request carries
   #150 review follow-up), so a same-id retry sent right after is never
   turned away as a duplicate of a still-pending row; settle() never
   raises, so it can only delay that answer, never fail it. Any other
-  route (/describe, /clean, transcription, ...)
-  asks the accounts service whether the user still exists (/usage/user,
-  one primary-key read), so a deleted account is cut off at once there
-  too (design 3.2, 6.1); or
+  route (whisper-engine transcription,
+  local-only /cutout, ...) asks the accounts service whether the user still
+  exists (/usage/user, one primary-key read), so a deleted account is cut
+  off at once there too (design 3.2, 6.1); or
 - the shared beta token (beta_auth), accepted while ACCEPT_BETA_TOKENS is on
-  (default) so TestFlight builds without sign-in keep working. Not metered;
-  beta_auth's rate limit still applies. Paths in `beta_always` take it even
-  with the flag off (/mood, until App Attest lands: design 6.5).
+  (default) so TestFlight builds without sign-in keep working, under
+  beta_auth's rate limit. While METER_BETA_TOKENS is on (it is off unless
+  set), a metered route reserves and settles it the same way, through
+  /usage/reserve_beta: no per-caller identity, so one daily cap per route
+  covers every beta caller together (api #41). Off, a beta call never
+  reaches the accounts service: no reserve, no settle, no secret needed.
+  Paths in `beta_always` take it even with the flag off (/mood, until App
+  Attest lands: design 6.5).
 
 Fail closed: when the accounts service cannot be reached for a signed-in
 call (or its keys were never fetched), the answer is 503
@@ -44,14 +49,28 @@ is refused (409), since no result is stored (design 6.1). Without one, a
 fresh id is made here.
 
 Environment: ACCOUNTS_URL (default http://127.0.0.1:8007),
-ACCOUNTS_INTERNAL_SECRET (same value as the accounts service), and
-ACCEPT_BETA_TOKENS (1/0). Like BETA_TOKENS they live in the repo root .env,
-which beta_auth loads.
+ACCOUNTS_INTERNAL_SECRET (same value as the accounts service),
+ACCEPT_BETA_TOKENS (1/0, default 1) and METER_BETA_TOKENS (1/0, default 0).
+Like BETA_TOKENS they live in the repo root .env, which beta_auth loads.
+Turn METER_BETA_TOKENS on only once the accounts service answers on
+ACCOUNTS_URL with its database migrated, every AI service holds the
+secret, and the app shows a plan "beta" 429 as a daily limit, not the Plus
+paywall: before that, every metered beta call would answer 503.
+
+A request also carrying a valid X-Internal-Secret (ACCOUNTS_INTERNAL_SECRET)
+skips reserve/settle on a metered route: another AI service has already
+metered the call under its own feature (chatbot forwarding a tool call to
+text-clean-expand under the turn's "chat" charge) and attaches it so the
+same unit is not billed twice. The caller's own Authorization header still
+goes through the usual checks above it. A request that came through the
+Cloudflare tunnel (it carries Cf-Connecting-IP) never counts as internal,
+secret or not, as the accounts service fences its own internal routes.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import threading
@@ -93,6 +112,16 @@ COST_USD = {
     "image_edit": 0.04,
     "photo_push": 0.01,
     "mood": 0.0005,
+    # A single Gemini vision call (/describe, and /cutout's prompted modes):
+    # cheaper than a drawn image, pricier than a text-only "expand" call.
+    "describe": 0.01,
+    # One qwen3.7-flash call over a handful of small (336px) photos -- lighter
+    # than photo_push's two-call compose over full-size ones.
+    "collections_round": 0.005,
+    # YanYi is a partner-hosted endpoint with no published per-call or
+    # per-minute rate; this estimate follows published hosted-ASR pricing
+    # (OpenAI Whisper API: $0.006/minute) for a typical short voice note.
+    "transcribe": 0.006,
 }
 
 # Tests swap in an httpx transport (a fake accounts service, or the real one
@@ -106,6 +135,12 @@ def accounts_url() -> str:
 
 def accept_beta_tokens() -> bool:
     return (os.environ.get("ACCEPT_BETA_TOKENS") or "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def meter_beta_tokens() -> bool:
+    """Whether a beta-token call on a metered route reserves and settles
+    (api #41). Parsed like ACCEPT_BETA_TOKENS, but off when unset or empty."""
+    return (os.environ.get("METER_BETA_TOKENS") or "0").strip().lower() not in ("0", "false", "no", "off")
 
 
 def _client() -> httpx.Client:
@@ -207,6 +242,20 @@ def _internal_headers() -> Dict[str, str]:
     return {"X-Internal-Secret": secret}
 
 
+def _is_internal_call(request) -> bool:
+    """True when another AI service attached the same secret it uses to
+    call the accounts service (same trust boundary: server-side only,
+    never sent to a client). Never for a request cloudflared forwarded
+    (Cf-Connecting-IP): the AI services call each other on loopback, so a
+    secret arriving through the tunnel has leaked, and is ignored the way
+    poc/accounts/usage.py's internal_caller refuses it."""
+    if request.headers.get("cf-connecting-ip") is not None:
+        return False
+    secret = os.environ.get("ACCOUNTS_INTERNAL_SECRET", "").strip()
+    header = request.headers.get("X-Internal-Secret")
+    return bool(secret) and bool(header) and hmac.compare_digest(header.encode(), secret.encode())
+
+
 def reserve(user_id: uuid.UUID, feature: str, request_id: uuid.UUID, model: str) -> httpx.Response:
     """The accounts service's answer: 200 reserved, 401 unknown user, 409
     duplicate or conflicting request_id, 429 quota, 503 service_paused (a
@@ -233,6 +282,33 @@ def reserve(user_id: uuid.UUID, feature: str, request_id: uuid.UUID, model: str)
         return response
     if response.status_code not in (200, 401, 409, 429):
         raise AccountsUnavailable("reserve answered {}".format(response.status_code))
+    return response
+
+
+def reserve_beta(feature: str, request_id: uuid.UUID, model: str) -> httpx.Response:
+    """Like reserve(), for the shared beta token (api #41): no user_id, a
+    429 quota means the route's daily beta cap, not a plan's. The accounts
+    service's answer: 200 reserved, 409 duplicate or conflicting
+    request_id, 429 quota, 503 service_paused. Raises AccountsUnavailable
+    for anything else."""
+    try:
+        with _client() as client:
+            response = client.post(
+                "/usage/reserve_beta",
+                headers=_internal_headers(),
+                json={
+                    "feature": feature,
+                    "request_id": str(request_id),
+                    "model": model,
+                    "cost_usd": COST_USD[feature],
+                },
+            )
+    except httpx.HTTPError as exc:
+        raise AccountsUnavailable(type(exc).__name__)
+    if response.status_code == 503 and _reason(response) == "service_paused":
+        return response
+    if response.status_code not in (200, 409, 429):
+        raise AccountsUnavailable("reserve_beta answered {}".format(response.status_code))
     return response
 
 
@@ -331,8 +407,9 @@ class Ticket:
 
 def take_ticket(request) -> Optional[Ticket]:
     """For a handler that settles later: the request's ticket, or None when
-    the call is not metered (beta token). The gate then settles only a
-    non-2xx answer (failed) and leaves a 2xx to the handler."""
+    the call is not metered (an unmetered route, or the beta token while
+    METER_BETA_TOKENS is off). The gate then settles only a non-2xx answer
+    (failed) and leaves a 2xx to the handler."""
     ticket = getattr(request.state, "ai_ticket", None)
     if ticket is not None:
         ticket.taken = True
@@ -349,6 +426,26 @@ def _request_id(header: Optional[str]) -> uuid.UUID:
         return uuid.UUID(header or "")
     except ValueError:
         return uuid.uuid4()
+
+
+async def _serve_metered(request, call_next, request_id: uuid.UUID, feature: str):
+    """Run the handler under a reserved ticket and settle it: `ok` on a 2xx
+    answer, `failed` otherwise, unless the handler already took the ticket
+    to settle later itself (take_ticket)."""
+    ticket = Ticket(request_id, feature)
+    request.state.ai_ticket = ticket
+    try:
+        response = await call_next(request)
+    except Exception:
+        await asyncio.to_thread(ticket.settle, False)
+        raise
+    ok = 200 <= response.status_code < 300
+    if ok:
+        if not ticket.taken:
+            _attach_settle(response, ticket, True)
+    else:
+        await asyncio.to_thread(ticket.settle, False)
+    return response
 
 
 def install(
@@ -377,7 +474,30 @@ def install(
                 return _reject(401, "invalid_token", "the beta token is no longer accepted; sign in")
             if not beta_auth._limiter.allow(token):
                 return JSONResponse({"detail": "beta rate limit exceeded"}, status_code=429)
-            return await call_next(request)
+
+            # Off (the default), every beta call goes straight to the
+            # handler, as before api #41: nothing here talks to accounts.
+            if not meter_beta_tokens():
+                return await call_next(request)
+
+            spec = metered.get(path)
+            if spec is None or request.method != "POST" or (spec.applies is not None and not spec.applies(request)):
+                return await call_next(request)
+
+            if _is_internal_call(request):
+                return await call_next(request)
+
+            # Every beta caller shares one bucket per route (api #41): no
+            # per-caller identity to check or lock, just a flat daily cap.
+            request_id = _request_id(request.headers.get("X-Request-ID"))
+            try:
+                answer = await asyncio.to_thread(reserve_beta, spec.feature, request_id, spec.model)
+            except AccountsUnavailable as exc:
+                log.warning("beta reserve unavailable: %s", exc)
+                return _reject(503, "accounts_unavailable", "sign-in service unavailable, try again shortly")
+            if answer.status_code in (409, 429, 503):
+                return JSONResponse(answer.json(), status_code=answer.status_code)
+            return await _serve_metered(request, call_next, request_id, spec.feature)
 
         try:
             user_id = await asyncio.to_thread(verify_access_token, token)
@@ -405,6 +525,9 @@ def install(
                 return _reject(401, "unknown_user", "this account no longer exists; sign in again")
             return await call_next(request)
 
+        if _is_internal_call(request):
+            return await call_next(request)
+
         request_id = _request_id(request.headers.get("X-Request-ID"))
         try:
             answer = await asyncio.to_thread(reserve, user_id, spec.feature, request_id, spec.model)
@@ -416,26 +539,24 @@ def install(
         if answer.status_code in (409, 429, 503):
             return JSONResponse(answer.json(), status_code=answer.status_code)
 
-        ticket = Ticket(request_id, spec.feature)
-        request.state.ai_ticket = ticket
-        try:
-            response = await call_next(request)
-        except Exception:
-            await asyncio.to_thread(ticket.settle, False)
-            raise
-        ok = 200 <= response.status_code < 300
-        if ok:
-            if not ticket.taken:
-                _attach_settle(response, ticket, True)
-        else:
-            await asyncio.to_thread(ticket.settle, False)
-        return response
+        return await _serve_metered(request, call_next, request_id, spec.feature)
 
     if jwt is None:
         print("[ai_auth] WARNING: PyJWT[crypto] is not installed -- signed-in calls will "
               "answer 503; run pip install -r requirements.txt")
+    beta_metered = meter_beta_tokens()
     if not os.environ.get("ACCOUNTS_INTERNAL_SECRET", "").strip():
-        print("[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call "
-              "will answer 503")
+        if beta_metered:
+            print("[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call, "
+                  "and every metered beta-token call, will answer 503")
+        else:
+            print("[ai_auth] WARNING: ACCOUNTS_INTERNAL_SECRET is empty -- every signed-in call "
+                  "will answer 503")
     print("[ai_auth] gate active: user tokens via {}, beta tokens {}".format(
         accounts_url(), "accepted" if accept_beta_tokens() else "refused"))
+    if beta_metered:
+        print("[ai_auth] beta metering on (METER_BETA_TOKENS): metered routes reserve and settle "
+              "beta-token calls through {}/usage/reserve_beta".format(accounts_url()))
+    else:
+        print("[ai_auth] beta metering off (METER_BETA_TOKENS): beta-token calls never reach "
+              "the accounts service")

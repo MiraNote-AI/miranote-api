@@ -11,7 +11,8 @@ until the next UTC midnight, or until the budget is raised (restart).
     ACCOUNTS_DAILY_BUDGET_USD                 all features together
     ACCOUNTS_DAILY_BUDGET_USD_<FEATURE>       one feature: CHAT, EXPAND,
                                               IMAGE_GENERATE, IMAGE_EDIT,
-                                              PHOTO_PUSH, MOOD
+                                              PHOTO_PUSH, MOOD, DESCRIBE,
+                                              COLLECTIONS_ROUND, TRANSCRIBE
 
 Unset or empty means no budget, so nothing changes until one is set. 0
 pauses the feature at once.
@@ -24,10 +25,27 @@ pauses the feature at once.
   users at the same moment can still each see the spend before the others'
   rows commit (the lock is per user), and overshoot by those calls: at
   most one per database connection (15 with SQLAlchemy's default pool).
-- Only reserved calls count. Beta-token calls never reserve (ai_auth.py),
-  so they are neither counted nor stopped by a budget.
+- While the AI services run with METER_BETA_TOKENS on, the shared beta
+  token reserves too, through /usage/reserve_beta, with rows tagged
+  device_key_id='beta' instead of a user_id; this budget counts them the
+  same as any other row (api #41). Off (their default), beta calls never
+  reach this service.
 
     .venv/bin/python budget.py      today's spend per feature, with budgets
+
+Beta daily caps (api #41, same file): a flat per-route request cap for the
+shared beta token, independent of the USD kill switch above and of a
+signed-in user's plan cap in quotas.py -- there is no user to carry a plan.
+
+    BETA_DAILY_CAP_<FEATURE>   CHAT, EXPAND, IMAGE_GENERATE, IMAGE_EDIT,
+                               PHOTO_PUSH, MOOD, DESCRIBE, COLLECTIONS_ROUND,
+                               TRANSCRIBE; unset = the default below
+
+Over the cap, /usage/reserve_beta answers 429 with the same shape a user
+quota does: {"reason": "quota", "feature", "plan": "beta", "limit",
+"resets_at"}. Counted the same way as a user cap (quotas.py): `ok` rows
+and `pending` rows younger than PENDING_COUNTS_FOR, reset at the next UTC
+midnight.
 """
 
 from __future__ import annotations
@@ -40,7 +58,7 @@ import sys
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Optional, Set, Tuple
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 import config
@@ -54,6 +72,26 @@ ai_usage = AiUsage.__table__
 
 TOTAL = "total"
 ENV_PREFIX = "ACCOUNTS_DAILY_BUDGET_USD"
+
+# Tags a row made by the shared beta token (no user_id) instead of a device
+# key (App Attest, 6.5) or a signed-in user.
+BETA_DEVICE_KEY = "beta"
+BETA_CAP_ENV_PREFIX = "BETA_DAILY_CAP"
+
+# feature -> default daily request cap for the shared beta token (api #41):
+# generous enough that real TestFlight usage never sees it, tight enough to
+# bound a token pulled out of the IPA. Override with BETA_DAILY_CAP_<FEATURE>.
+_DEFAULT_BETA_CAPS = {
+    "chat": 500,
+    "expand": 500,
+    "image_generate": 50,
+    "image_edit": 50,
+    "photo_push": 20,
+    "mood": 1000,
+    "describe": 500,
+    "collections_round": 100,
+    "transcribe": 300,
+}
 
 # (day, scope) pairs already logged, so a tripped budget logs once a day
 # per process, not on every refused request.
@@ -89,7 +127,28 @@ def from_env() -> Dict[str, Decimal]:
     return budgets
 
 
-def _day_start(now: dt.datetime) -> dt.datetime:
+def beta_caps_from_env() -> Dict[str, int]:
+    """feature -> daily request cap for the shared beta token. Read once at
+    startup; a malformed value stops the service rather than running
+    unbounded."""
+    caps = {}
+    for feature, default in _DEFAULT_BETA_CAPS.items():
+        name = "{}_{}".format(BETA_CAP_ENV_PREFIX, feature.upper())
+        raw = os.environ.get(name, "").strip()
+        if not raw:
+            caps[feature] = default
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            raise RuntimeError("{} is not a whole number: {!r}".format(name, raw))
+        if value < 0:
+            raise RuntimeError("{} must be 0 or more: {!r}".format(name, raw))
+        caps[feature] = value
+    return caps
+
+
+def day_start(now: dt.datetime) -> dt.datetime:
     return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
@@ -101,11 +160,46 @@ async def spend_today(conn: AsyncConnection, now: dt.datetime) -> Dict[str, Deci
         .where(
             ai_usage.c.feature.in_(sorted(quotas.METERED_FEATURES)),
             ai_usage.c.status.in_(("ok", "pending")),
-            ai_usage.c.created_at >= _day_start(now),
+            ai_usage.c.created_at >= day_start(now),
         )
         .group_by(ai_usage.c.feature)
     )
     return {feature: spent for feature, spent in rows}
+
+
+async def beta_usage_today(conn: AsyncConnection, feature: str, now: dt.datetime) -> int:
+    """Units the shared beta token has used today (UTC) against `feature`:
+    `ok` rows and `pending` rows younger than PENDING_COUNTS_FOR, the same
+    rule a user cap uses (quotas.usage)."""
+    counted = and_(
+        ai_usage.c.device_key_id == BETA_DEVICE_KEY,
+        ai_usage.c.feature == feature,
+        or_(
+            ai_usage.c.status == "ok",
+            and_(ai_usage.c.status == "pending", ai_usage.c.created_at > now - quotas.PENDING_COUNTS_FOR),
+        ),
+        ai_usage.c.created_at >= day_start(now),
+    )
+    used = (await conn.execute(select(func.coalesce(func.sum(ai_usage.c.units), 0)).where(counted))).scalar_one()
+    return int(used)
+
+
+async def beta_quota(
+    conn: AsyncConnection, feature: str, units: int, caps: Dict[str, int], now: dt.datetime
+) -> Optional[Dict[str, Any]]:
+    """The 429 body when the shared beta token has reached its daily cap on
+    `feature`, else None."""
+    cap = caps[feature]
+    used = await beta_usage_today(conn, feature, now)
+    if used + units <= cap:
+        return None
+    return {
+        "reason": "quota",
+        "feature": feature,
+        "plan": "beta",
+        "limit": cap,
+        "resets_at": (day_start(now) + dt.timedelta(days=1)).isoformat(),
+    }
 
 
 async def paused(
@@ -130,7 +224,7 @@ async def paused(
         return {
             "reason": "service_paused",
             "feature": feature,
-            "resets_at": (_day_start(now) + dt.timedelta(days=1)).isoformat(),
+            "resets_at": (day_start(now) + dt.timedelta(days=1)).isoformat(),
             "detail": "this feature is paused for today, try again later",
         }
     return None

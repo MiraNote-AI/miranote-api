@@ -67,10 +67,15 @@ class _Looks:
 @pytest.fixture
 def svc(monkeypatch):
     import beta_auth
+    from fake_accounts import FakeAccounts
 
     beta_auth._limiter._hits.clear()
     monkeypatch.setenv("BETA_TOKENS", "test-token")
     monkeypatch.delenv("ACCEPT_BETA_TOKENS", raising=False)
+    # /chat is metered (chat); the beta token now reserves against the
+    # accounts service too (api #41).
+    FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
     monkeypatch.setattr(main, "image_client", _Looks())
     # A store of this test's own: no session leaks into the next test.
     monkeypatch.setattr(main, "sessions", SessionStore(ttl_seconds=3600))

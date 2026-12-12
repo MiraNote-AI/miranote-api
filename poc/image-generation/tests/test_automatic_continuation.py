@@ -24,6 +24,7 @@ import os
 import unittest
 from unittest import mock
 
+import pytest
 from fastapi.testclient import TestClient
 from google import genai
 from google.genai import types
@@ -39,6 +40,16 @@ from shared import vertex_client
 from stylize import stylizer
 
 os.environ.setdefault("BETA_TOKENS", "test-token")
+
+
+@pytest.fixture(autouse=True)
+def _beta_accounts(monkeypatch):
+    """/describe is metered (describe, api #151 follow-up): the beta token
+    now reserves against the accounts service too."""
+    from fake_accounts import FakeAccounts
+
+    FakeAccounts().install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
 # The stub has to be the transport the SDK itself uses: httpx2 from
 # google-genai 3.0, httpx before. Not "whichever imports": other packages pull

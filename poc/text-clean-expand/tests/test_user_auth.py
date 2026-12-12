@@ -102,11 +102,23 @@ def test_a_failed_retry_after_a_paid_first_call_is_served_and_charged(svc):
     assert accounts.statuses("expand") == ["ok"]
 
 
-def test_unmetered_routes_take_a_user_token(svc):
+@pytest.mark.parametrize(
+    "path, payload, reply",
+    [
+        ("/clean", {"text": "x"}, "Clean."),
+        ("/shorten", {"text": "x"}, "Short."),
+        ("/keywords", {"text": "x"}, '[{"term": "x", "score": 5}]'),
+        ("/caption", {"text": "x"}, "A caption."),
+    ],
+    ids=["clean", "shorten", "keywords", "caption"],
+)
+def test_clean_shorten_keywords_and_caption_share_the_expand_cap(svc, path, payload, reply):
+    """/clean, /shorten, /keywords and /caption all meter as expand too
+    (api #151 follow-up): the free cap is shared by every one-shot route."""
     http, fake_llm, accounts = svc
-    fake_llm.reply_with("Clean.")
-    assert http.post("/clean", json={"text": "x"}, headers=accounts.headers()).status_code == 200
-    assert accounts.rows == {}
+    fake_llm.reply_with(reply)
+    assert http.post(path, json=payload, headers=accounts.headers()).status_code == 200
+    assert accounts.statuses("expand") == ["ok"]
 
 
 def test_accounts_down_is_503_for_a_metered_route(svc):
@@ -126,12 +138,14 @@ def test_beta_flag_off_rejects_the_beta_token(svc, monkeypatch):
 
 
 def test_mood_keeps_the_beta_token_with_the_flag_off(svc, monkeypatch):
-    """Until App Attest (design 6.5): signed-out /mood rides the beta token."""
+    """Until App Attest (design 6.5): signed-out /mood rides the beta token.
+    /mood is metered too (api #41): the beta_always exemption is only from
+    the sign-in requirement, not from the daily cap."""
     http, fake_llm, accounts = svc
     monkeypatch.setenv("ACCEPT_BETA_TOKENS", "0")
     fake_llm.reply_with("calm")
     assert http.post("/mood", json={"text": "a page"}, headers=BETA).status_code == 200
-    assert accounts.rows == {}
+    assert accounts.beta_charged("mood") == 1
 
 
 def test_signed_in_mood_is_metered(svc):

@@ -43,6 +43,7 @@ def svc(monkeypatch):
     monkeypatch.setattr(main, "run_turn", turn)
     accounts = FakeAccounts(caps={"chat": 1})
     accounts.install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
     return TestClient(main.app), turn, accounts
 
 
@@ -92,10 +93,12 @@ def test_accounts_down_is_503(svc):
     assert turn.calls == 0
 
 
-def test_the_beta_token_still_works_by_default_unmetered(svc):
+def test_the_beta_token_still_works_and_is_metered(svc):
+    """/chat is metered (api #41): the beta token reserves against the
+    accounts service too, landing in the same ledger."""
     http, turn, accounts = svc
     assert chat(http, BETA).status_code == 200
-    assert accounts.rows == {}
+    assert accounts.beta_charged("chat") == 1
 
 
 def test_beta_flag_off_rejects_the_beta_token(svc, monkeypatch):

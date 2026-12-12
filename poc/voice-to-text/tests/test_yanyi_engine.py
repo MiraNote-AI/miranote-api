@@ -6,6 +6,8 @@ import io
 import pytest
 from fastapi.testclient import TestClient
 
+from fake_accounts import FakeAccounts
+
 from tests.conftest import load_voice_main
 
 
@@ -39,7 +41,10 @@ class _YanYiStub:
 
 @pytest.fixture
 def yanyi_app(stub_whisper, stub_emotion, monkeypatch):
-    """App loaded with the YanYi engine selected and the network call stubbed."""
+    """App loaded with the YanYi engine selected and the network call stubbed.
+    /transcribe is metered as "transcribe" under this engine (api #151
+    follow-up), so the beta token now reserves against the accounts
+    service too."""
     monkeypatch.setenv("BETA_TOKENS", "test-token")
     monkeypatch.setenv("LLM_API_KEY", "fake")
     monkeypatch.setenv("WHISPER_MODEL", "tiny")
@@ -52,14 +57,17 @@ def yanyi_app(stub_whisper, stub_emotion, monkeypatch):
     monkeypatch.setattr(main, "yanyi_transcribe", stub, raising=False)
     monkeypatch.setattr(main, "get_whisper_model", lambda: stub_whisper)
     monkeypatch.setattr(main, "analyze_emotion", stub_emotion, raising=False)
+    accounts = FakeAccounts()
+    accounts.install(monkeypatch)
+    monkeypatch.setenv("METER_BETA_TOKENS", "1")  # the metered beta path (api #41; off by default)
 
     from fastapi.testclient import TestClient
     client = TestClient(main.app, headers={"Authorization": "Bearer test-token"})
-    return client, main, stub
+    return client, main, stub, accounts
 
 
 def test_yanyi_text_becomes_raw_text(yanyi_app):
-    test_client, _, stub = yanyi_app
+    test_client, _, stub, _ = yanyi_app
     r = test_client.post("/transcribe", files=_files(), params={"with_emotion": "false"})
     assert r.status_code == 200, r.text
     body = r.json()
@@ -93,9 +101,19 @@ def test_the_whisper_path_reports_itself_as_the_engine(voice_client):
     assert body["raw_text"] == "hello world"
 
 
+def test_yanyi_transcription_reserves_the_transcribe_cap(yanyi_app):
+    """Every YanYi call hits the paid hosted API, so it is metered regardless
+    of `correct` -- unlike Whisper, where only the correction pass is paid
+    (api #153 fix)."""
+    test_client, _, _, accounts = yanyi_app
+    r = test_client.post("/transcribe", files=_files(), params={"correct": "false", "with_emotion": "false"})
+    assert r.status_code == 200, r.text
+    assert accounts.statuses("transcribe") == ["ok"]
+
+
 def test_yanyi_never_calls_the_llm_corrector(yanyi_app, monkeypatch):
     """Correction costs up to ~60s and would erase the reason to use YanYi."""
-    test_client, main, _ = yanyi_app
+    test_client, main, _, _ = yanyi_app
     calls = []
 
     async def spy(text):
@@ -117,7 +135,7 @@ def test_yanyi_never_calls_the_llm_corrector(yanyi_app, monkeypatch):
 def test_yanyi_truncation_flag_reaches_the_caller(yanyi_app):
     """YanYi reports a clipped recording; a caller that cannot see it would
     silently keep a partial note."""
-    test_client, main, stub = yanyi_app
+    test_client, main, stub, _ = yanyi_app
     stub.payload = {"text": "partial", "truncated": True, "request_id": "req-2"}
     r = test_client.post("/transcribe", files=_files(), params={"with_emotion": "false"})
     assert r.status_code == 200, r.text
@@ -129,7 +147,7 @@ def test_yanyi_budget_exhaustion_is_reported_as_itself(yanyi_app):
     A generic 500 here would send someone debugging the wrong thing."""
     from yanyi_client import YanYiError
 
-    test_client, _, stub = yanyi_app
+    test_client, _, stub, _ = yanyi_app
     stub.error = YanYiError(402, "YanYi budget exhausted.", code="budget_exhausted")
     r = test_client.post("/transcribe", files=_files(), params={"with_emotion": "false"})
     assert r.status_code == 402
@@ -139,7 +157,7 @@ def test_yanyi_budget_exhaustion_is_reported_as_itself(yanyi_app):
 def test_yanyi_being_unreachable_is_a_bad_gateway(yanyi_app):
     from yanyi_client import YanYiError
 
-    test_client, _, stub = yanyi_app
+    test_client, _, stub, _ = yanyi_app
     stub.error = YanYiError(502, "YanYi is unreachable.", code="network_error")
     r = test_client.post("/transcribe", files=_files(), params={"with_emotion": "false"})
     assert r.status_code == 502
@@ -149,7 +167,7 @@ def test_yanyi_being_unreachable_is_a_bad_gateway(yanyi_app):
 def test_emotion_still_runs_on_the_yanyi_path(yanyi_app):
     """Emotion is acoustic and local; it does not depend on which engine
     produced the words."""
-    test_client, _, _ = yanyi_app
+    test_client, _, _, _ = yanyi_app
     r = test_client.post("/transcribe", files=_files(), params={"with_emotion": "true"})
     assert r.status_code == 200, r.text
     body = r.json()
@@ -168,7 +186,7 @@ def test_an_unknown_engine_name_stops_the_service(monkeypatch):
 
 
 def test_health_reports_the_engine_in_use(yanyi_app):
-    test_client, _, _ = yanyi_app
+    test_client, _, _, _ = yanyi_app
     body = test_client.get("/health").json()
     assert body["engine"] == "yanyi"
 
@@ -184,7 +202,7 @@ def test_the_yanyi_engine_refuses_to_start_without_a_key(monkeypatch):
 
 
 def test_health_says_yanyi_is_reachable_once_probed(yanyi_app, monkeypatch):
-    test_client, main, _ = yanyi_app
+    test_client, main, _, _ = yanyi_app
     monkeypatch.setattr(main, "yanyi_health", lambda **kwargs: True)
     # yanyi_app sets LLM_API_KEY, so startup would also probe the LLM provider.
     monkeypatch.setattr(main, "_check_llm", lambda: None)
@@ -197,7 +215,7 @@ def test_health_says_yanyi_is_unreachable_without_killing_the_service(
 ):
     """A transient network blip at startup must not leave a dead process, but
     it must be visible -- the failure mode that hid #73 was invisibility."""
-    test_client, main, _ = yanyi_app
+    test_client, main, _, _ = yanyi_app
 
     def boom(**kwargs):
         raise OSError("connection refused")
@@ -213,7 +231,7 @@ def test_health_says_yanyi_is_unreachable_without_killing_the_service(
 def test_the_upload_timeout_leaves_the_ios_client_room(yanyi_app):
     """The iOS client gives up at 110s and Cloudflare's edge at 125s. A YanYi
     timeout above those fires after the caller has already stopped listening."""
-    test_client, _, stub = yanyi_app
+    test_client, _, stub, _ = yanyi_app
     test_client.post("/transcribe", files=_files(), params={"with_emotion": "false"})
     _, kwargs = stub.calls[0]
     assert kwargs["timeout"] < 110

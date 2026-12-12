@@ -48,12 +48,20 @@ app = FastAPI(title="MiraNote Text Clean & Expand", version="0.1.0")
 # browser preflight, which carries no Authorization header.
 # /mood keeps taking the beta token until App Attest lands (design 6.5);
 # signed in, it is metered like the rest.
+# /clean, /shorten, /keywords and /caption share the "expand" bucket rather
+# than each getting a feature of their own: all four are the same one-shot
+# MODEL call /expand already meters, so a separate cap per route would add
+# accounting without changing what it protects (api #151 follow-up).
 ai_auth.install(
     app,
     metered={
+        "/clean": ai_auth.Metered("expand", model=MODEL),
         "/expand": ai_auth.Metered("expand", model=MODEL),
         "/polish": ai_auth.Metered("expand", model=MODEL),
         "/rewrite": ai_auth.Metered("expand", model=MODEL),
+        "/shorten": ai_auth.Metered("expand", model=MODEL),
+        "/keywords": ai_auth.Metered("expand", model=MODEL),
+        "/caption": ai_auth.Metered("expand", model=MODEL),
         "/mood": ai_auth.Metered("mood", model=MODEL),
     },
     beta_always={"/mood"},
