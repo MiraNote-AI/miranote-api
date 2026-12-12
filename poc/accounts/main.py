@@ -13,7 +13,8 @@ retention jobs (purge.py), run here a minute after start, then every
 hour. Step 8: taste events and their switch (taste.py), off unless
 TASTE_EVENTS_ENABLED=1. api #41: the shared beta token reserves and is
 daily-capped too (/usage/reserve_beta, caps in budget.py) while the AI
-services run with METER_BETA_TOKENS on.
+services run with METER_BETA_TOKENS on. Collaboration v0 (api #174):
+shared collections, members, invite links and join (sharing.py).
 
     GET /health -> {"status", "db"}; 503 when the database does not answer
     /auth/*, /.well-known/jwks.json, /me, DELETE /me -> see auth.py
@@ -21,6 +22,7 @@ services run with METER_BETA_TOKENS on.
         /me/usage -> see usage.py
     /subscriptions/sync, /appstore/notifications -> see subscriptions.py
     /events, /me/preferences -> see taste.py
+    /shared/* -> see sharing.py
 """
 
 from __future__ import annotations
@@ -35,6 +37,8 @@ from contextlib import asynccontextmanager
 
 import httpx
 from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -45,6 +49,7 @@ import budget
 import config
 import db
 import purge
+import sharing
 import subscriptions
 import taste
 import tokens
@@ -101,6 +106,8 @@ async def lifespan(app: FastAPI):
     startup whether it is reachable. The service still starts when it is not
     (Neon may be waking up); /health answers 503 until it is."""
     app.state.internal_secret = config.internal_secret()
+    app.state.share_link_key = config.share_link_key()
+    app.state.share_limits = sharing.Limits()
     app.state.budgets = budget.from_env()
     app.state.beta_caps = budget.beta_caps_from_env()
     app.state.taste_events_enabled = config.taste_events_enabled()
@@ -147,12 +154,35 @@ app.include_router(auth.router)
 app.include_router(usage.router)
 app.include_router(subscriptions.router)
 app.include_router(taste.router)
+app.include_router(sharing.router)
+app.add_exception_handler(sharing.ShareError, sharing.share_error_handler)
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid_request(request: Request, exc: RequestValidationError):
+    """/shared/* answers {"reason", "detail"} for a body that does not
+    parse too (design 6.2); every other route keeps FastAPI's answer."""
+    if request.url.path.startswith("/shared/"):
+        return sharing.invalid_request(exc)
+    return await request_validation_exception_handler(request, exc)
+
+
+_SHARE_LINK_PATH = "/shared/links/"
+
+
+def _loggable_path(path: str) -> str:
+    """The path without an invite token: a token is a working link."""
+    if not path.startswith(_SHARE_LINK_PATH):
+        return path
+    _, slash, rest = path[len(_SHARE_LINK_PATH):].partition("/")
+    return _SHARE_LINK_PATH + "{token}" + slash + rest
 
 
 # Logs method, path, status and time only. Never the body, the headers or
 # the query string: they carry identity tokens, refresh tokens and Apple's
-# signed payloads. uvicorn's own access log (which prints the query string)
-# is turned off in run.sh for the same reason.
+# signed payloads. Nor an invite token in a /shared/links/ path
+# (_loggable_path). uvicorn's own access log (which prints the query string
+# and the path) is turned off in run.sh for the same reason.
 @app.middleware("http")
 async def _log_request(request: Request, call_next):
     started = time.monotonic()
@@ -161,7 +191,7 @@ async def _log_request(request: Request, call_next):
         "request",
         extra={
             "method": request.method,
-            "path": request.url.path,
+            "path": _loggable_path(request.url.path),
             "status": response.status_code,
             "ms": round((time.monotonic() - started) * 1000),
         },
