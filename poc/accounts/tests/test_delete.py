@@ -311,6 +311,7 @@ def test_retention_deletes_only_rows_past_their_period(clean_db):
     assert run_purge() == dict(
         {
             "users": 0,
+            "users_failed": 0,
             "sessions": 1,
             "subscriptions": 2,
             "app_store_notifications": 1,

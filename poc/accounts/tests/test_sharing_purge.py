@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import logging
 import uuid
 from types import SimpleNamespace
 
@@ -148,6 +149,28 @@ def zero_counts():
     return dict.fromkeys(SHARED_COUNTS, 0)
 
 
+class _Records(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+@pytest.fixture
+def purge_log():
+    """The purge's log records. The service's "accounts" logger does not
+    propagate (main.py), so caplog would not see them."""
+    handler = _Records()
+    logger = logging.getLogger("accounts.purge")
+    logger.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        logger.removeHandler(handler)
+
+
 # --- the account purge (design 9.1) -----------------------------------------------------
 
 
@@ -181,7 +204,7 @@ def test_an_owner_who_deletes_their_account_leaves_the_collection_to_the_editor_
     mark_deleted(ann)
 
     counts = run_purge()
-    assert counts["users"] == 1
+    assert counts["users"] == 1 and counts["users_failed"] == 0
     assert {k: counts[k] for k in SHARED_COUNTS} == dict(
         zero_counts(),
         shared_pages_deleted=1,  # her own page
@@ -310,6 +333,51 @@ def test_an_r2_failure_leaves_the_purged_files_queued_for_the_next_pass(client, 
     assert queued() == set() and not waiting & set(r2.objects)
 
 
+def test_an_account_that_cannot_be_purged_is_logged_and_skipped_and_the_others_go_on(client, r2, purge_log):
+    """One transaction per account (the #173 review): an account that still
+    fails (here a row that refers to it and that the purge does not know)
+    is logged by id and left for the next pass; the other marked accounts
+    and the retention deletes are not held up."""
+    ann, bob, sam = new_user(), new_user(), new_user()
+    anns = create(client, ann)
+    member(anns, sam, "editor")
+    anns_page_id = uuid.uuid4()
+    anns_page = contribute(client, r2, ann, anns, anns_page_id, mode="own")
+    bobs = create(client, bob)
+    contribute(client, r2, bob, bobs, uuid.uuid4(), mode="own")
+    run_sql(
+        "INSERT INTO sessions (user_id, family_id, token_hash, expires_at) "
+        "VALUES (:u, gen_random_uuid(), 'expired', now() - interval '1 second')",
+        u=sam,
+    )
+    mark_deleted(ann)
+    mark_deleted(bob)
+    run_sql("CREATE TABLE purge_test_blocker (user_id uuid NOT NULL REFERENCES users (id))")
+    try:
+        run_sql("INSERT INTO purge_test_blocker (user_id) VALUES (:u)", u=ann)
+        counts = run_purge()
+        assert counts["users"] == 1 and counts["users_failed"] == 1
+        assert counts["sessions"] == 1  # the retention deletes ran
+        assert counts["shared_collections_deleted"] == 1  # Bob's
+        assert run_sql("SELECT id FROM users WHERE deletion_requested_at IS NOT NULL") == [(ann,)]
+        assert owner_of(bobs) is None
+        # Ann's transaction rolled back whole: nothing of hers moved or queued.
+        assert owner_of(anns) == ann and page_row(anns_page_id)[0] == 1
+        assert files_of(ann) == set(anns_page.files) and queued() & keys(anns, *anns_page.files) == set()
+        failed = [r for r in purge_log if r.getMessage() == "account purge failed"]
+        assert len(failed) == 1
+        assert failed[0].user_id == str(ann) and failed[0].error == "IntegrityError"
+        text = " ".join(str(v) for v in vars(failed[0]).values())
+        for other in (bob, sam, anns, bobs):
+            assert str(other) not in text
+    finally:
+        run_sql("DROP TABLE purge_test_blocker")
+
+    counts = run_purge()
+    assert counts["users"] == 1 and counts["users_failed"] == 0 and counts["shared_collections_passed"] == 1
+    assert owner_of(anns) == sam and run_sql("SELECT count(*) FROM users WHERE id = :u", u=ann) == [(0,)]
+
+
 def test_purge_py_prints_the_shared_counts_next_to_the_others(client, r2, capsys):
     ann = new_user()
     collection_id = create(client, ann)
@@ -317,7 +385,7 @@ def test_purge_py_prints_the_shared_counts_next_to_the_others(client, r2, capsys
     mark_deleted(ann)
     assert asyncio.run(purge._main()) == 0
     out = capsys.readouterr().out.splitlines()
-    for line in ("users: 1 row(s) deleted", "sessions: 0 row(s) deleted",
+    for line in ("users: 1 row(s) deleted", "users_failed: 0", "sessions: 0 row(s) deleted",
                  "shared_collections_deleted: 1", "shared_pages_deleted: 0", "shared_files_queued: 2",
                  "r2_queued: 2"):
         assert line in out, out

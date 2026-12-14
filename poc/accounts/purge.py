@@ -1,10 +1,12 @@
 """The purge and retention jobs (design 7.2). Both are safe to run any
 number of times, in any order, on any number of hosts.
 
-- Purge: every account marked by DELETE /me is deleted. First what it
-  holds in shared collections goes (api #177, sharing_purge.purge_account:
-  its pages and elements, owned collections passed on or deleted, its
-  links revoked), then the users row; the
+- Purge: every account marked by DELETE /me is deleted, each in its own
+  transaction, so one that fails is logged (its id only) and left for the
+  next pass while the others and the retention deletes go ahead (api
+  #177). First what the account holds in shared collections goes
+  (sharing_purge.purge_account: its pages and elements, owned collections
+  passed on or deleted, its links revoked), then the users row; the
   foreign keys do the rest: its sessions go, and subscriptions and
   ai_usage keep their rows with user_id set to null (pseudonymized).
   Taste events are already gone: DELETE /me deletes them, and they
@@ -120,7 +122,9 @@ async def purge_account(conn: AsyncConnection, user_id: uuid.UUID) -> Optional[D
 
 async def purge_deleted_accounts(conn: AsyncConnection, *where: Any) -> List[uuid.UUID]:
     """Delete the accounts marked for deletion (narrowed by `where`), in the
-    caller's transaction; returns their ids."""
+    caller's transaction; returns their ids. Sign-in uses it for one
+    account; the hourly pass gives each account its own transaction
+    (run_once)."""
     marked = (
         await conn.execute(
             select(users.c.id).where(users.c.deletion_requested_at.is_not(None), *where).order_by(users.c.id)
@@ -130,22 +134,31 @@ async def purge_deleted_accounts(conn: AsyncConnection, *where: Any) -> List[uui
 
 
 async def run_once(engine: AsyncEngine, now: dt.datetime) -> Dict[str, int]:
-    """One purge and retention pass in one transaction; rows per table, and
-    what the accounts held in shared collections (sharing_purge.COUNTS)."""
+    """One purge and retention pass: each marked account in its own
+    transaction, then the retention deletes in one. Returns rows per table,
+    the accounts that could not be purged (users_failed), and what the
+    accounts held in shared collections (sharing_purge.COUNTS)."""
+    counts = {"users": 0, "users_failed": 0}
     shared = sharing_purge.new_counts()
-    async with engine.begin() as conn:
+    async with engine.connect() as conn:
         marked = (
             await conn.execute(
                 select(users.c.id).where(users.c.deletion_requested_at.is_not(None)).order_by(users.c.id)
             )
         ).scalars().all()
-        counts = {"users": 0}
-        for user_id in marked:
-            done = await purge_account(conn, user_id)
-            if done is not None:
-                counts["users"] += 1
-                for name, value in done.items():
-                    shared[name] += value
+    for user_id in marked:
+        try:
+            async with engine.begin() as conn:
+                done = await purge_account(conn, user_id)
+        except Exception as exc:  # noqa: BLE001 -- the next pass retries this one; the others go on
+            log.warning("account purge failed", extra={"user_id": str(user_id), "error": type(exc).__name__})
+            counts["users_failed"] += 1
+            continue
+        if done is not None:
+            counts["users"] += 1
+            for name, value in done.items():
+                shared[name] += value
+    async with engine.begin() as conn:
         for table, stmt in _retention(now).items():
             counts[table] = (await conn.execute(stmt)).rowcount
     counts.update(shared)
@@ -272,7 +285,7 @@ async def _main() -> int:
     finally:
         await engine.dispose()
     for table, count in counts.items():
-        if table in sharing_purge.COUNTS:
+        if table == "users_failed" or table in sharing_purge.COUNTS:
             print("{}: {}".format(table, count))
         else:
             print("{}: {} row(s) deleted".format(table, count))
