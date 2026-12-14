@@ -100,8 +100,13 @@ def test_display_names_are_1_to_40_characters(clean_db):
     for i, name in enumerate(["", "A" * 41]):
         with pytest.raises(IntegrityError, match="ck_shared_profiles_display_name"):
             add_profile(add_user("bad-{}".format(i)), name)
-    with pytest.raises(IntegrityError, match="display_name"):
+    # No name only on a row that holds a suspension (migration 0007, api #178).
+    with pytest.raises(IntegrityError, match="ck_shared_profiles_name_or_suspended"):
         add_profile(add_user("null"), None)
+    suspended = add_user("suspended")
+    run_sql("INSERT INTO shared_profiles (user_id, suspended_at) VALUES (:u, now())", u=suspended)
+    with pytest.raises(IntegrityError, match="ck_shared_profiles_name_or_suspended"):
+        run_sql("UPDATE shared_profiles SET suspended_at = NULL WHERE user_id = :u", u=suspended)
 
 
 def test_collection_titles_are_1_to_80_characters(clean_db):

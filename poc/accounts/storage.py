@@ -120,9 +120,11 @@ class Storage:
         )
         return url, {"Content-Type": content_type, "Content-Length": str(byte_size)}
 
-    def presign_get(self, key: str) -> str:
+    def presign_get(self, key: str, ttl: dt.timedelta = GET_TTL) -> str:
+        """A GET URL, 1 h unless `ttl` says otherwise (sharing_admin's are
+        15 minutes, api #178)."""
         return self.client.generate_presigned_url(
-            "get_object", Params={"Bucket": self.bucket, "Key": key}, ExpiresIn=int(GET_TTL.total_seconds())
+            "get_object", Params={"Bucket": self.bucket, "Key": key}, ExpiresIn=int(ttl.total_seconds())
         )
 
     # --- network, in a thread ------------------------------------------------

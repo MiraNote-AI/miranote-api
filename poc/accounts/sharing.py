@@ -2,8 +2,10 @@
 join (collaboration v0, api #174). The collaboration design
 (MiraNote-AI/.github#40), sections 1.1-1.3, 3, 6.2 routes 1-4 and 6-12,
 6.3 and 6.5. Pages and files are in sharing_pages.py (api #175), sync in
-sharing_sync.py (api #176), and what leaves with a person who leaves, is
-removed or deletes their account is in sharing_purge.py (api #177).
+sharing_sync.py (api #176), what leaves with a person who leaves, is
+removed or deletes their account in sharing_purge.py (api #177), and
+reports, blocks and the moderation webhook in sharing_safety.py and
+sharing_webhook.py (api #178).
 
     GET    /shared/profile                                -> {"display_name"}
     PUT    /shared/profile               {display_name}   -> the same
@@ -21,7 +23,8 @@ Every route but the preview depends on current_user. Errors are
 {"reason", "detail"} (design 6.2): 404 not_found for an id the caller
 cannot see, 403 not_member for a collection the caller is not (or no
 longer) in, 403 forbidden_role when their role does not allow the action
-(RIGHTS below, design 3).
+(RIGHTS below, design 3). A suspended user (api #178) gets 403 suspended
+on every route that adds or changes content, names or membership (writer).
 
 Every write to a collection first locks its row (FOR NO KEY UPDATE), then
 checks the caller's role, then writes; each change it makes takes the next
@@ -276,6 +279,7 @@ RESETS_PER_DAY = 20
 LOOKUPS_PER_MINUTE = 60
 WRITES_PER_MINUTE = 60  # page writes (api #175)
 CALLS_PER_MINUTE = 300  # every signed-in /shared/* call, sync included (api #176)
+REPORTS_PER_DAY = 20  # reports stored (api #178)
 
 
 class Limits:
@@ -290,6 +294,8 @@ class Limits:
         self.writes = RateLimiter(WRITES_PER_MINUTE, 60, clock)
         # Per user, every route that needs one (count_call).
         self.calls = RateLimiter(CALLS_PER_MINUTE, 60, clock)
+        # Per user: reports that pass the checks (route 19, api #178).
+        self.reports = RateLimiter(REPORTS_PER_DAY, 86400, clock)
 
 
 def _limit(limiter: RateLimiter, key: str) -> None:
@@ -308,6 +314,24 @@ async def count_call(request: Request, user_id: uuid.UUID = Depends(current_user
     runs before the body is read, so every call of a signed-in user counts,
     refused ones too; a call over the limit is not counted."""
     _limit(request.app.state.share_limits.calls, str(user_id))
+
+
+async def writer(request: Request, user_id: uuid.UUID = Depends(current_user)) -> uuid.UUID:
+    """current_user for the routes that add or change shared content, names
+    or membership: profile, create and rename, role change, links, join,
+    page save, presence and file registration. A user moderation suspended
+    (shared_profiles.suspended_at, `sharing_admin suspend-user`, api #178)
+    gets 403 suspended there. Reads, sync, reports, blocks and the routes
+    that only take something away (leave, remove, transfer, revoke, page
+    and collection delete) keep current_user, so a suspended user can still
+    protect themselves and leave."""
+    async with request.app.state.engine.connect() as conn:
+        suspended = (
+            await conn.execute(select(profiles.c.suspended_at).where(profiles.c.user_id == user_id))
+        ).scalar_one_or_none()
+    if suspended is not None:
+        raise ShareError(403, "suspended", "Your sharing is suspended.")
+    return user_id
 
 
 # cloudflared runs on the same Mac as the service and connects from here.
@@ -564,7 +588,7 @@ async def get_profile(request: Request, user_id: uuid.UUID = Depends(current_use
 
 
 @router.put("/shared/profile")
-async def put_profile(body: ProfileBody, request: Request, user_id: uuid.UUID = Depends(current_user)):
+async def put_profile(body: ProfileBody, request: Request, user_id: uuid.UUID = Depends(writer)):
     """A new name writes one `member` change in each collection where the
     caller is owner, editor or viewer, so the other members' next sync
     brings it (api #176). Those collections are locked first, in id order,
@@ -632,7 +656,7 @@ async def _create(conn: AsyncConnection, collection_id: uuid.UUID, user_id: uuid
 
 @router.put("/shared/collections/{collection_id}")
 async def put_collection(
-    collection_id: uuid.UUID, body: CollectionBody, request: Request, user_id: uuid.UUID = Depends(current_user)
+    collection_id: uuid.UUID, body: CollectionBody, request: Request, user_id: uuid.UUID = Depends(writer)
 ):
     """Creates (201, the caller is owner) or renames (200, owner only)."""
     title = _clean(body.title, TITLE_MAX)
@@ -699,7 +723,7 @@ async def patch_member(
     member_id: uuid.UUID,
     body: RoleBody,
     request: Request,
-    user_id: uuid.UUID = Depends(current_user),
+    user_id: uuid.UUID = Depends(writer),
 ):
     """Owner only: editor <-> viewer, or a removed member back in with a
     role (they count against the member limit again)."""
@@ -813,7 +837,7 @@ async def transfer_owner(
 
 @router.post("/shared/collections/{collection_id}/links")
 async def post_link(
-    collection_id: uuid.UUID, body: LinkBody, request: Request, user_id: uuid.UUID = Depends(current_user)
+    collection_id: uuid.UUID, body: LinkBody, request: Request, user_id: uuid.UUID = Depends(writer)
 ):
     """The live link of that role, made when there is none (14 days).
     Owner and editors (Q5). `reset` (owner only) revokes the live link and
@@ -966,9 +990,10 @@ async def join(
     token: str,
     request: Request,
     body: Optional[JoinBody] = None,
-    user_id: uuid.UUID = Depends(current_user),
+    user_id: uuid.UUID = Depends(writer),
 ):
-    """Joins with the link's role. A member already in gets their own role
+    """Joins with the link's role. A suspended user gets 403 suspended
+    before anything else (writer). A member already in gets their own role
     back, whatever the link. Otherwise, in this order: 410 for a link that
     no longer works, 403 cannot_join when the owner removed or blocked the
     caller, 409 collection_full, 409 collection_limit, then 409

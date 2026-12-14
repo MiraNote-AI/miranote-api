@@ -17,7 +17,9 @@ services run with METER_BETA_TOKENS on. Collaboration v0 (api #174):
 shared collections, members, invite links and join (sharing.py); api
 #175: shared pages and files on R2 (sharing_pages.py, storage.py), whose
 unused files the hourly pass deletes (purge.py); api #176: the sync feed
-(sharing_sync.py), whose old changes the hourly pass prunes; api #179:
+(sharing_sync.py), whose old changes the hourly pass prunes; api #178:
+reports, blocks and suspension (sharing_safety.py), the moderation
+webhook (sharing_webhook.py), retried by the hourly pass; api #179:
 the share link's web page, robots.txt and the universal-link file, on
 the share host only (share_site.py).
 
@@ -27,7 +29,8 @@ the share host only (share_site.py).
         /me/usage -> see usage.py
     /subscriptions/sync, /appstore/notifications -> see subscriptions.py
     /events, /me/preferences -> see taste.py
-    /shared/* -> see sharing.py, sharing_pages.py and sharing_sync.py
+    /shared/* -> see sharing.py, sharing_pages.py, sharing_sync.py and
+        sharing_safety.py
     /s/{token}, /robots.txt, /.well-known/apple-app-site-association
         (share host only) -> see share_site.py
 """
@@ -59,7 +62,9 @@ import purge
 import share_site
 import sharing
 import sharing_pages
+import sharing_safety
 import sharing_sync
+import sharing_webhook
 import storage
 import subscriptions
 import taste
@@ -109,6 +114,8 @@ _setup_logging()
 # Tests swap in an httpx.MockTransport serving a fake Apple (keys, token
 # and revoke endpoints).
 APPLE_TRANSPORT = None
+# The same for the moderation webhook (a fake Discord, api #178).
+WEBHOOK_TRANSPORT = None
 
 
 @asynccontextmanager
@@ -119,6 +126,9 @@ async def lifespan(app: FastAPI):
     app.state.internal_secret = config.internal_secret()
     app.state.share_link_key = config.share_link_key()
     app.state.share_limits = sharing.Limits()
+    # None without SHARING_REPORT_WEBHOOK_URL: reports are only stored.
+    # A URL that is not https stops startup here.
+    app.state.report_webhook = sharing_webhook.from_config(WEBHOOK_TRANSPORT)
     app.state.share_site = share_site.from_config()
     app.state.budgets = budget.from_env()
     app.state.beta_caps = budget.beta_caps_from_env()
@@ -135,7 +145,9 @@ async def lifespan(app: FastAPI):
     app.state.storage = storage.from_config()
     ok = await db.ping(app.state.engine, config.HEALTH_DB_TIMEOUT_SECONDS)
     log.info("startup", extra={"db": "ok" if ok else "unreachable"})
-    purge_task = asyncio.create_task(purge.run_forever(app.state.engine, app.state.storage))
+    purge_task = asyncio.create_task(
+        purge.run_forever(app.state.engine, app.state.storage, app.state.report_webhook)
+    )
     try:
         yield
     finally:
@@ -144,6 +156,8 @@ async def lifespan(app: FastAPI):
         await app.state.apple_revoker.aclose()
         await app.state.apple_keys.aclose()
         await app.state.appstore.aclose()
+        if app.state.report_webhook is not None:
+            await app.state.report_webhook.aclose()
 
 
 # No /docs, /redoc or /openapi.json: there is no beta gate in front of this
@@ -175,6 +189,7 @@ app.include_router(sharing.router, dependencies=_SHARED_CALLS)
 app.include_router(sharing.public_router)
 app.include_router(sharing_pages.router, dependencies=_SHARED_CALLS)
 app.include_router(sharing_sync.router, dependencies=_SHARED_CALLS)
+app.include_router(sharing_safety.router, dependencies=_SHARED_CALLS)
 app.add_exception_handler(sharing.ShareError, sharing.share_error_handler)
 # The share link's page, robots.txt and the universal-link file (api #179):
 # public, on the share host only, counted per IP like the preview.

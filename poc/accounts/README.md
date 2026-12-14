@@ -19,8 +19,11 @@ and the hourly sweep of unused files (`purge.py`). api #176: the sync feed
 (`sharing_sync.py`) and the hourly prune of its old changes (`purge.py`).
 api #177: what leaves the server with a person who leaves a shared
 collection, is removed or deletes their account (`sharing_purge.py`, run
-by leave and remove and by the purge). api #179: the share link's web
-page, robots.txt and the universal-link file on `share.miranote.app`
+by leave and remove and by the purge). api #178: reports, blocks and
+suspension (`sharing_safety.py`), the moderation webhook
+(`sharing_webhook.py`) and the moderation commands
+(`python -m sharing_admin`). api #179: the share link's web page,
+robots.txt and the universal-link file on `share.miranote.app`
 (`share_site.py`, Share page below).
 
 Stack: FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 17.
@@ -36,7 +39,7 @@ cache, no session-level `SET`), so Neon's pooled URL works as is.
 | `ai_usage` | one row per AI request; the only source of quotas |
 | `app_attest_keys` | App Attest device keys, not linked to a user |
 | `taste_events` | tier 2: the user's choices, never content (Taste events below) |
-| `shared_profiles` | sharing: the display name other members see (1-40 characters); `suspended_at` for moderation |
+| `shared_profiles` | sharing: the display name other members see (1-40 characters); `suspended_at` for moderation (a row may hold only a suspension, with no name) |
 | `shared_collections` | sharing: one shared collection (id made by the app), its owner, title (1-80) and last change number |
 | `shared_members` | sharing: who is in a collection, as `owner`, `editor`, `viewer` or `removed` |
 | `shared_links` | sharing: invite links (`editor` or `viewer`); the token is rebuilt from the id, never stored |
@@ -44,7 +47,7 @@ cache, no session-level `SET`), so Neon's pooled URL works as is.
 | `shared_assets` | sharing: one row per file in R2 (photo, sticker, backdrop, audio, page snapshot) |
 | `shared_changes` | sharing: the change feed the app syncs from; ids only, no content |
 | `shared_presence` | sharing: who is editing a page made together, until when |
-| `shared_reports` | sharing: reports of a page or a person (App Review 1.2) |
+| `shared_reports` | sharing: reports of a page or a person (App Review 1.2); `posted_at` once the moderation webhook took it |
 | `shared_blocks` | sharing: who blocked whom |
 | `shared_asset_deletions` | sharing: R2 deletes still to do, retried hourly |
 
@@ -85,6 +88,13 @@ development) and a token scoped to that bucket (Object Read & Write).
 Optional: without all four the service starts, logs `shared file storage
 not configured`, and the file routes answer 503 `storage_unavailable`
 (Sharing API, Files).
+
+`SHARING_REPORT_WEBHOOK_URL` (api #178) is the Discord webhook of the
+private moderation channel (decision Q15): each report is posted there
+(Sharing API, Reports). Optional: without it the service logs `report
+webhook not configured` and reports are only stored. It must be an https
+URL, or the service does not start. The URL holds the webhook's token, so
+it is never logged; keep it out of commits like the other secrets.
 
 The share page's settings (api #179) are optional: `SHARE_HOST`,
 `SHARE_INSTALL_URL`, `SHARE_SAFETY_EMAIL` and `SHARE_APP_IDS` (Share page
@@ -195,7 +205,7 @@ files is kept as in the `shared_*` rows below (collaboration design, section
 | Shared files (R2) | kept | keys queued at once (leave, removal) or by the purge, then deleted in R2 in the hourly pass, retried until R2 confirms | -- | sharing |
 | `shared_changes` (ids only, no content) | kept | | 30 days, except each live page's latest change (ids only) | sync |
 | `shared_presence` (who is editing a page) | kept 45 s from the last `editing: true` | deleted with the account | deleted in the hourly pass once expired | sync |
-| `shared_reports` | kept | user ids set to null | 1 year | safety review, legal holds |
+| `shared_reports` (reason, ids, the reporter's note) | kept | user ids set to null | 1 year from the report, open or closed; deleted in the hourly pass | safety review, legal holds |
 
 So deleted data is gone from every copy within 30 days of the purge. The
 last two accounts rows rely on host jobs that are not in this repo yet
@@ -510,7 +520,9 @@ Pages and files (api #175): `sharing_pages.py` and `storage.py`, design 2,
 4.1-4.3, 6.2 routes 13-18, 6.3-6.5. What leaves with a person who leaves,
 is removed or deletes their account (api #177): `sharing_purge.py`, design
 1.7 and 9.1-9.2 (Data retention above). Sync (api #176): `sharing_sync.py`,
-design 5.1, 5.3, 2.3, 6.2 route 5 and 6.5.
+design 5.1, 5.3, 2.3, 6.2 route 5 and 6.5. Reports, blocks, suspension and
+the moderation tools (api #178): `sharing_safety.py`, `sharing_webhook.py`
+and `sharing_admin.py`, design 11, 6.2 routes 19-20 and 9.4, decision Q15.
 
 **Order (from the review of #173).** `shared_collections.owner_id`,
 `shared_pages.author_id` and `shared_assets.uploader_id` have no cascade,
@@ -542,6 +554,10 @@ with them.
 | 16 | `PUT /shared/collections/{id}/pages/{page_id}/presence` | member | `{"editing"}` | 204; 429 |
 | 17 | `POST /shared/collections/{id}/assets` | owner, editor | `{"asset_id", "page_id", "kind", "content_type", "byte_size", "sha256"}` | 201 `{"upload": {"url", "method": "PUT", "headers", "expires_at"}}` / 200 `{"ready": true}`; 409 `asset_conflict`; 413 `too_large`; 422 `unsupported_type`; 429 `quota_exceeded` + `used`, `limit`; 503 |
 | 18 | `POST /shared/collections/{id}/assets/urls` | member | `{"asset_ids"}` (at most 100) | `{"urls": {"<asset_id>": "<url>"}, "expires_at"}`; 503 |
+| 19 | `POST /shared/reports` | member, or a working link | `{"collection_id", "page_id"?, "user_id"?, "reason", "note"?, "link_token"?}` | 202 `{"report_id"}`; 422 `invalid_reason`, `invalid_note`; 403 `not_member`; 404; 429 |
+| 20 | `PUT /shared/blocks/{user_id}` | user | | 204; also removes them from the caller's collections; 404; 422 `invalid_request` (oneself) |
+| 20 | `DELETE /shared/blocks/{user_id}` | user | | 204, also when there was no block |
+| 20 | `GET /shared/blocks` | user | | `{"blocks": [{"user_id", "display_name"}]}`, newest first |
 
 A collection is `{"id", "title", "owner_id", "seq", "created_at",
 "updated_at"}`; a member is `{"user_id", "role", "display_name",
@@ -551,8 +567,9 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   them (`current_version`; `used` and `limit`). 404 `not_found` for an id
   the caller cannot see (an unknown collection, or a member, link or page
   not in it). 403 `not_member` when the caller is not, or no longer, in the
-  collection. 403 `forbidden_role` when their role does not allow it. A
-  body or id that does not parse is 422 `invalid_request`. 401 comes from
+  collection. 403 `forbidden_role` when their role does not allow it. 403
+  `suspended` for a suspended user's write (Suspension below). A body or
+  id that does not parse is 422 `invalid_request`. 401 comes from
   `current_user`, as on every accounts route.
 - **Rights** (design 3, Q5) are one table in code, `sharing.RIGHTS`. The
   owner renames, deletes, changes roles, removes, transfers, and resets or
@@ -656,7 +673,8 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   a minute per user across every `/shared/*` route but the preview, sync
   included (counted before the body is read, so refused calls count too;
   `sharing.count_call`, api #176), 30 joins
-  an hour and 20 link resets a day per user, 60 previews a minute per IP,
+  an hour, 20 link resets and 20 reports a day per user (only reports that
+  pass the checks count), 60 previews a minute per IP,
   60 writes a minute per user (routes 13, 15 and 16 together; file
   registrations are not counted, since the per-file sizes and the quota
   bound them, so a page with 20 files is one write). Rate limits live in
@@ -744,8 +762,9 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   `shared_presence` rows whose `until` has passed. The hourly pass runs
   four steps, each on its own: the purge (`purge.purge_accounts`, one
   transaction per account), the retention deletes (`purge.delete_expired`),
-  the file sweep and the feed prune. A failure of one is logged and does
-  not stop the others; `purge.py` as a CLI runs all four.
+  the file sweep and the feed prune, and a fifth since api #178, the
+  report posts that failed (Reports below). A failure of one is logged and
+  does not stop the others; `purge.py` as a CLI runs all five.
 - **Client IP** (`sharing.client_ip`). The preview's per-IP limit counts
   `CF-Connecting-IP` when the connection comes from loopback (127.0.0.1
   or ::1) and the header holds one address. The beta's cloudflared runs
@@ -764,6 +783,110 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
     preview would count as the proxy: read `Fly-Client-IP` then, from
     Fly's proxy only. Design 6.5 also suggests a Cloudflare
     rate-limiting rule on `share.miranote.app`.
+- **Reports** (route 19, `sharing_safety.py`, api #178; design 11, App
+  Review 1.2). The reporter is an owner, editor or viewer of the
+  collection, or sends a working link of it as `link_token` (the token of
+  route 11, for the report on the join sheet); anyone else gets 403
+  `not_member`. `reason` is one of `spam`, `sexual`, `harassment`,
+  `violence`, `self_harm`, `other` (else 422 `invalid_reason`). `note` is
+  optional, trimmed, at most 500 characters, and may hold line breaks and
+  tabs but no other control character (422 `invalid_note`). `page_id` must
+  be a page of the collection and `user_id` an account (404). The report
+  is stored with status `open`, then the answer is 202 `{"report_id"}`.
+  20 reports a day per user (429 `rate_limited` with `Retry-After`).
+- **The moderation webhook** (`sharing_webhook.py`, decision Q15). After
+  the report's transaction commits, it is posted to
+  `SHARING_REPORT_WEBHOOK_URL`, a private Discord channel, as plain text:
+  the report id, the reason, the collection id, the page id (or `none`),
+  `note: yes` or `no`, and the command that shows it. Nothing else: no
+  note text, no name, no title, no image, no file URL. Mentions are off.
+  `posted_at` records the post. A post that fails (an answer other than
+  2xx, such as a 429, a timeout, or no connection) leaves `posted_at`
+  null; the hourly pass posts those reports again, oldest first, at most
+  100, stopping at the first failure. Each post holds the report's row
+  lock and another post skips a locked row, so the route and the pass do
+  not post one report twice at once; a post Discord took whose
+  `posted_at` did not commit is posted again. The report is in the
+  database before anything is sent, so a failed post never loses it.
+  Without the setting, nothing is posted, and the hourly pass logs how
+  many reports wait; once it is set, the waiting reports are posted. The
+  team answers in the channel within 24 h in the beta (Q15) and acts with
+  the moderation commands below.
+- **Blocks** (route 20). A block is the blocker's own. Sync sends the
+  blocked ids as `blocked_user_ids` and the phone hides their pages and
+  elements (api #176). The server refuses their join to a collection the
+  blocker owns (403 `cannot_join`), and on `PUT` removes them from every
+  collection the blocker owns where they are editor or viewer, as the
+  owner's remove does: role `removed`, a `member` change, their content
+  leaves with them (route 7). Every collection the blocker owns is locked
+  first, in id order, so a join at the same time either comes first and
+  is then removed, or waits and sees the block. Unblocking does not let
+  them back in: the owner can (route 6 or 7). Blocking oneself is 422
+  `invalid_request`, an id with no account 404.
+- **Suspension** (`sharing.writer`, api #178). A user with
+  `shared_profiles.suspended_at` set (`sharing_admin suspend-user`) gets
+  403 `suspended` on every route that adds or changes content, names or
+  membership: profile (2), create and rename (3), role change (6), links
+  (9), join (12), page save (13), presence (16) and file registration
+  (17). The check comes after the call limit and before anything else.
+  Reads, sync, reports and blocks stay open, and so does what only takes
+  something away: leave and remove (7), transfer (8, so an owner can hand
+  the collection on and leave), revoke (10), page delete (15) and
+  collection delete (4). A suspended user can still protect themselves and
+  leave. A user who never chose a name gets a profile row with no name
+  that only holds the suspension; others see no name for them, as before.
+
+### Moderation commands
+
+There is no admin UI in the beta (design 11). A team member runs these on
+the accounts host, from `poc/accounts` with its `.env` (`DATABASE_URL`,
+and the `R2_*` settings for the URLs), as `purge.py` and `backfill.py` are
+run:
+
+```bash
+.venv/bin/python -m sharing_admin show-report <report_id>
+.venv/bin/python -m sharing_admin show-link <link_id>
+.venv/bin/python -m sharing_admin remove-page <page_id>
+.venv/bin/python -m sharing_admin remove-user-content <user_id> [--collection <collection_id>]
+.venv/bin/python -m sharing_admin suspend-user <user_id>
+.venv/bin/python -m sharing_admin unsuspend-user <user_id>
+.venv/bin/python -m sharing_admin close-report <report_id> actioned|dismissed
+```
+
+- **`show-report`** prints the report (status, reason, time, whether it
+  was posted, the reporter, the note), the collection (title, owner), the
+  reported user (name, role, suspension, their pages there) and the page
+  (title, mode, author, version, each element's kind, author and text or
+  file name), then each of the page's files with a presigned GET URL valid
+  15 minutes. It downloads nothing and changes nothing. User text is
+  printed quoted, with control and format characters as `\uXXXX`, so it
+  cannot move the terminal.
+- **`show-link`** prints an invite link (role, maker, expiry, revoked or
+  not, joins), its collection (title, owner, members, cover) and every page
+  of it (title, mode, author). A report from the share page arrives by
+  email at `SHARE_SAFETY_EMAIL` with only the link id (Share page below);
+  this finds the collection and its pages, to act on with the commands
+  below. It changes nothing.
+- **`remove-page`** deletes the page as route 15 does: its files are queued
+  for deletion in R2, the cover is cleared if it was this page, and the
+  members' phones drop it at their next sync.
+- **`remove-user-content`** takes the user's pages, elements and files out
+  of one collection (`--collection`) or of every collection, as leave and
+  remove do (`sharing_purge.purge_user`). Their memberships stay: remove
+  them as the owner, or suspend them.
+- **`suspend-user`** / **`unsuspend-user`** set and clear `suspended_at`
+  (Suspension above). A suspension is per account: a person who deletes
+  their account and signs in again has a new one.
+- **`close-report`** sets the status to `actioned` or `dismissed`, with
+  the time (`handled_at`).
+
+Each command runs in one transaction and prints what it found or changed.
+Exit 0 when done, 1 when the id is not found (nothing changes), 2 for a
+usage error, 3 when the command failed: then only the error's type is
+printed, since a database error can quote row values. Nothing secret is
+printed; the presigned URLs are the only credentials, and they expire
+after 15 minutes. Reports are kept a year from when they were made, open
+or closed (Data retention above).
 
 ## Share page
 
@@ -790,7 +913,8 @@ design section 8, Q6 and Q8. Routes 21-23 of design 6.2:
   Ann". Then "See all N pages in MiraNote", **Get MiraNote**
   (`SHARE_INSTALL_URL`), **Open in MiraNote** (`miranote://s/<token>`) and
   **Report this page** (`mailto:` `SHARE_SAFETY_EMAIL`, with the link id in
-  the body so a report can be traced; wrapped in `<!--email_off-->` so
+  the body so a report can be traced, with `sharing_admin show-link`,
+  Moderation commands above; wrapped in `<!--email_off-->` so
   Cloudflare's email obfuscation leaves it alone).
 - **What it does not show** (design 8.2): no member name but the owner's.
   A page the owner added says "Added by Ann"; anyone else's says "Added by

@@ -129,6 +129,22 @@ def r2_settings() -> Optional[dict]:
     }
 
 
+# The moderation webhook of shared-collection reports (collaboration
+# design 11, Q15; api #178): a Discord webhook URL of a private channel.
+# Optional: without it reports are stored and nothing is posted. The URL
+# holds the webhook's token, so it is never logged or quoted in an error.
+def report_webhook_url() -> Optional[str]:
+    """SHARING_REPORT_WEBHOOK_URL, or None when unset. Read per call.
+    RuntimeError, without the value, when it is not an https URL: a typo
+    would otherwise drop every post, or send reports in clear text."""
+    url = os.getenv("SHARING_REPORT_WEBHOOK_URL", "").strip()
+    if not url:
+        return None
+    if not url.startswith("https://") or len(url) <= len("https://"):
+        raise RuntimeError("SHARING_REPORT_WEBHOOK_URL is not an https URL -- see README.md (Sharing API, Reports)")
+    return url
+
+
 # The share link's web page (collaboration design 8, api #179): the host
 # it answers on, where Get MiraNote leads, the address Report writes to,
 # and the app ids in the universal-link file. All optional, with these

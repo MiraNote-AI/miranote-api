@@ -54,6 +54,9 @@ os.environ["SHARE_LINK_KEY"] = SHARE_LINK_KEY
 # without storage, and tests that need it install tests/fake_r2.py.
 for _name in ("R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
     os.environ.pop(_name, None)
+# Nor a real moderation webhook (api #178): reports are only stored, and
+# tests that post install a fake Discord (tests/test_sharing_safety.py).
+os.environ.pop("SHARING_REPORT_WEBHOOK_URL", None)
 
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402

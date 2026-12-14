@@ -3,8 +3,9 @@ collaboration design, section 4.1 (MiraNote-AI/.github#40). All ids are
 UUIDs, all times timestamptz.
 
 They live on models.Base, in the same database and migration chain as the
-accounts tables. Migration 0006 is the source of truth; these models
-mirror it, and tests/test_migrations.py fails when the two drift apart.
+accounts tables. Migrations 0006 and 0007 (api #178) are the source of
+truth; these models mirror them, and tests/test_migrations.py fails when
+the two drift apart.
 Import this module wherever models.Base.metadata must hold every table
 (migrations/env.py, the tests).
 
@@ -30,19 +31,24 @@ def _collection_fk() -> Any:
 
 
 class SharedProfile(Base):
-    """The name other members see; one per user who shares."""
+    """The name other members see; one per user who shares. A row without
+    a name only holds a suspension (migration 0007, api #178)."""
 
     __tablename__ = "shared_profiles"
     __table_args__ = (
         CheckConstraint("char_length(display_name) BETWEEN 1 AND 40", name="ck_shared_profiles_display_name"),
+        CheckConstraint(
+            "display_name IS NOT NULL OR suspended_at IS NOT NULL", name="ck_shared_profiles_name_or_suspended"
+        ),
     )
 
     user_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
     )
-    display_name: Mapped[str] = mapped_column(Text, nullable=False)
+    display_name: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     updated_at: Mapped[dt.datetime] = _ts(now=True)
-    # Set by moderation (API-6).
+    # Set by moderation (sharing_admin suspend-user, api #178): every
+    # sharing write and join answers 403 suspended.
     suspended_at: Mapped[Optional[dt.datetime]] = _ts(nullable=True)
 
 
@@ -209,6 +215,9 @@ class SharedReport(Base):
     status: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'open'"))
     created_at: Mapped[dt.datetime] = _ts(now=True)
     handled_at: Mapped[Optional[dt.datetime]] = _ts(nullable=True)
+    # When the moderation webhook took it (migration 0007, api #178); null
+    # until then, and the hourly pass posts it again.
+    posted_at: Mapped[Optional[dt.datetime]] = _ts(nullable=True)
 
 
 class SharedBlock(Base):

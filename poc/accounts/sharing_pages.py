@@ -14,12 +14,14 @@ design (MiraNote-AI/.github#40), sections 2 (the author rules), 4.1-4.3,
     POST   /shared/collections/{id}/assets/urls {asset_ids} -> {"urls", "expires_at"}
 
 The rights, errors, collection lock, change feed and rate limiter are
-sharing.py's. A file belongs to one page: the page_id it was registered
-with, or the first page that saves it. A page save checks the doc (4.2),
-HEADs each referenced file still pending in R2, marks the page's files it
-no longer references, and writes the page and one change, in one
-transaction under the collection's lock. Deleting a page queues its files'
-R2 keys; the hourly pass deletes them in R2 (purge.py).
+sharing.py's; a save, presence and a file registration refuse a suspended
+user (sharing.writer, api #178). A file belongs to one page: the page_id
+it was registered with, or the first page that saves it. A page save
+checks the doc (4.2), HEADs each referenced file still pending in R2,
+marks the page's files it no longer references, and writes the page and
+one change, in one transaction under the collection's lock. Deleting a
+page queues its files' R2 keys; the hourly pass deletes them in R2
+(purge.py).
 
 Files go straight between the phone and R2 with presigned URLs
 (storage.py). Without the R2 settings, routes 17 and 18, and a save that
@@ -35,7 +37,7 @@ import logging
 import math
 import re
 import uuid
-from typing import Any, Dict, List, Literal, NamedTuple, Optional, Set
+from typing import Any, Dict, List, Literal, NamedTuple, Optional, Set, Tuple
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
@@ -47,7 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 import sharing
 import storage
 from auth import current_user
-from sharing import ADD_PAGE, DELETE_ANY_PAGE, EDIT_OWN_PAGES, EDIT_TOGETHER_PAGES, RIGHTS, VIEW, ShareError
+from sharing import ADD_PAGE, DELETE_ANY_PAGE, EDIT_OWN_PAGES, EDIT_TOGETHER_PAGES, RIGHTS, VIEW, ShareError, writer
 from sharing_models import SharedPresence
 
 log = logging.getLogger("accounts.sharing")
@@ -422,7 +424,7 @@ async def _claim_files(
 
 @router.put("/shared/collections/{collection_id}/pages/{page_id}")
 async def put_page(
-    collection_id: uuid.UUID, page_id: uuid.UUID, request: Request, user_id: uuid.UUID = Depends(current_user)
+    collection_id: uuid.UUID, page_id: uuid.UUID, request: Request, user_id: uuid.UUID = Depends(writer)
 ):
     """Creates the page (base_version 0, 201) or saves a new version (200),
     in one transaction (design 6.2):
@@ -582,36 +584,46 @@ async def delete_page(
         mine = page.author_id == user_id and EDIT_OWN_PAGES in RIGHTS[role]
         if not (mine or DELETE_ANY_PAGE in RIGHTS[role]):
             raise ShareError(403, "forbidden_role", "Your role in this collection does not allow this.")
-        queued = (
-            await conn.execute(
-                text(
-                    "INSERT INTO shared_asset_deletions (r2_key) "
-                    "SELECT 'c/' || collection_id::text || '/' || id::text FROM shared_assets "
-                    "WHERE collection_id = :c AND page_id = :p ON CONFLICT (r2_key) DO NOTHING"
-                ),
-                {"c": collection_id, "p": page_id},
-            )
-        ).rowcount
-        await conn.execute(delete(assets).where(assets.c.collection_id == collection_id, assets.c.page_id == page_id))
-        await conn.execute(delete(pages).where(pages.c.id == page_id))
-        refs = [("page", page_id)]
-        cover = (
-            await conn.execute(
-                update(collections)
-                .where(collections.c.id == collection_id, collections.c.cover_page_id == page_id)
-                .values(cover_page_id=None, updated_at=func.now())
-                .returning(collections.c.id)
-            )
-        ).scalar_one_or_none()
-        if cover is not None:
-            refs.append(("collection", collection_id))
-        await sharing._log_changes(conn, collection_id, *refs)
+        queued, _ = await remove_page(conn, collection_id, page_id)
     log.info(
         "shared page deleted",
         extra={"collection_id": str(collection_id), "page_id": str(page_id), "user_id": str(user_id),
                "files_queued": queued},
     )
     return Response(status_code=204)
+
+
+async def remove_page(conn: AsyncConnection, collection_id: uuid.UUID, page_id: uuid.UUID) -> Tuple[int, int]:
+    """Route 15's delete, under the collection lock the caller holds (also
+    `sharing_admin remove-page`, api #178): queues the R2 key of every file
+    of the page (its page_id) and deletes their rows, deletes the page,
+    clears the cover if it was this page, and logs the changes. Returns
+    the keys newly queued and the collection's last change number."""
+    queued = (
+        await conn.execute(
+            text(
+                "INSERT INTO shared_asset_deletions (r2_key) "
+                "SELECT 'c/' || collection_id::text || '/' || id::text FROM shared_assets "
+                "WHERE collection_id = :c AND page_id = :p ON CONFLICT (r2_key) DO NOTHING"
+            ),
+            {"c": collection_id, "p": page_id},
+        )
+    ).rowcount
+    await conn.execute(delete(assets).where(assets.c.collection_id == collection_id, assets.c.page_id == page_id))
+    await conn.execute(delete(pages).where(pages.c.id == page_id))
+    refs = [("page", page_id)]
+    cover = (
+        await conn.execute(
+            update(collections)
+            .where(collections.c.id == collection_id, collections.c.cover_page_id == page_id)
+            .values(cover_page_id=None, updated_at=func.now())
+            .returning(collections.c.id)
+        )
+    ).scalar_one_or_none()
+    if cover is not None:
+        refs.append(("collection", collection_id))
+    seq = await sharing._log_changes(conn, collection_id, *refs)
+    return queued, seq
 
 
 # --- 16: presence ------------------------------------------------------------------------
@@ -623,7 +635,7 @@ async def put_presence(
     page_id: uuid.UUID,
     body: PresenceBody,
     request: Request,
-    user_id: uuid.UUID = Depends(current_user),
+    user_id: uuid.UUID = Depends(writer),
 ):
     """`editing: true` (anyone who may edit the page) holds the caller's
     row for 45 s; the phone repeats it every 20 s. `false` (any member)
@@ -652,7 +664,7 @@ async def put_presence(
 
 @router.post("/shared/collections/{collection_id}/assets")
 async def register_asset(
-    collection_id: uuid.UUID, body: AssetBody, request: Request, user_id: uuid.UUID = Depends(current_user)
+    collection_id: uuid.UUID, body: AssetBody, request: Request, user_id: uuid.UUID = Depends(writer)
 ):
     """Owner or editor. Registers a file and answers 201 with a 15 min
     presigned PUT (content type and length signed), or 200 {"ready": true}
