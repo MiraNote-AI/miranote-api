@@ -14,7 +14,6 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from fastapi.testclient import TestClient
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import NullPool
 
 import apple
@@ -309,15 +308,19 @@ def test_retention_deletes_only_rows_past_their_period(clean_db):
             u=live, ago=ago,
         )
 
-    assert run_purge() == {
-        "users": 0,
-        "sessions": 1,
-        "subscriptions": 2,
-        "app_store_notifications": 1,
-        "ai_usage": 2,
-        "app_attest_keys": 1,
-        "taste_events": 1,
-    }
+    assert run_purge() == dict(
+        {
+            "users": 0,
+            "users_failed": 0,
+            "sessions": 1,
+            "subscriptions": 2,
+            "app_store_notifications": 1,
+            "ai_usage": 2,
+            "app_attest_keys": 1,
+            "taste_events": 1,
+        },
+        **dict.fromkeys(SHARED_COUNTS, 0),
+    )
     assert run_sql("SELECT token_hash FROM sessions") == [("valid",)]
     assert sorted(r[0] for r in run_sql("SELECT original_transaction_id FROM subscriptions")) == ["in-grace", "recent"]
     assert run_sql("SELECT notification_uuid FROM app_store_notifications") == [("recent",)]
@@ -348,16 +351,20 @@ def test_the_first_purge_pass_runs_a_minute_after_start_then_hourly(monkeypatch)
     assert runs == [1, 2]
 
 
-# --- The purge and the sharing tables (api #173) ------------------------------
+# --- The purge and the sharing tables (api #173, #177) ------------------------
 
 
 # No cascade from shared_collections.owner_id, shared_pages.author_id or
-# shared_assets.uploader_id: the sharing purge (api #177) handles them first.
-GAP_177 = pytest.mark.xfail(
-    strict=True,
-    raises=IntegrityError,
-    reason="known gap until the sharing purge (api #177): no cascade from shared_collections.owner_id, "
-    "shared_pages.author_id or shared_assets.uploader_id",
+# shared_assets.uploader_id: the sharing purge (api #177, sharing_purge.py)
+# passes collections on and deletes pages and files first.
+SHARED_COUNTS = (
+    "shared_pages_deleted",
+    "shared_pages_changed",
+    "shared_pages_passed",
+    "shared_collections_passed",
+    "shared_collections_deleted",
+    "shared_links_revoked",
+    "shared_files_queued",
 )
 
 
@@ -368,7 +375,8 @@ def mark_deleted(user_id):
 def test_purge_deletes_a_user_who_owns_no_shared_rows(clean_db):
     # A member of someone else's collection, with a profile, blocks both
     # ways, a link they made, reports by and about them and presence on a
-    # page made together: the foreign keys take or pseudonymize all of it.
+    # page made together: all of it goes, or keeps its row with their id
+    # set to null; the link is revoked (design 9.1).
     owner, leaver = add_user("owner"), add_user("leaver")
     collection = add_collection(owner)
     add_member(collection, owner, "owner")
@@ -397,17 +405,16 @@ def test_purge_deletes_a_user_who_owns_no_shared_rows(clean_db):
     ]:
         assert count_rows(table, "{} = :u".format(column), u=leaver) == 0, (table, column)
     assert count_rows("shared_links") == 1 and count_rows("shared_reports") == 2
+    assert count_rows("shared_links", "revoked_at IS NOT NULL") == 1
     assert count_rows("shared_collections") == 1 and count_rows("shared_pages") == 1
     assert set(run_purge().values()) == {0}
 
 
-@GAP_177
 @pytest.mark.parametrize("holds", ["owner_id", "author_id", "uploader_id"])
 def test_purge_deletes_a_user_who_owns_a_collection_or_wrote_a_page_or_file(clean_db, holds):
-    """Today the purge's delete of such a user fails on that key, and the
-    failure rolls back the whole pass: the other marked accounts and the
-    retention deletes wait with it, every hour, until api #177 lands. No
-    route writes these tables yet; #177 must land before one does."""
+    """Until api #177 the delete of such a user failed on that key, and the
+    failure rolled back the whole pass. Now the collection passes to the
+    editor and the page or file is deleted first, and both accounts go."""
     owner, writer, other = add_user("owner"), add_user("writer"), add_user("other")
     collection = add_collection(owner)
     add_member(collection, owner, "owner")
@@ -421,15 +428,71 @@ def test_purge_deletes_a_user_who_owns_a_collection_or_wrote_a_page_or_file(clea
 
     assert run_purge()["users"] == 2
     assert count_rows("users", "deletion_requested_at IS NOT NULL") == 0
+    assert run_sql("SELECT owner_id FROM shared_collections") == [(writer if holds == "owner_id" else owner,)]
+    assert count_rows("shared_pages") == count_rows("shared_assets") == 0
 
 
-@GAP_177
 def test_signing_in_again_purges_a_deleted_account_that_owns_a_collection(client, fake_apple):
-    # Signing in again purges the old account first (auth.py) with the same
-    # delete, so until api #177 it fails too: a 500 on every sign-in.
+    # Signing in again purges the old account first (auth.py), in the
+    # sign-in transaction: until api #177 that failed with a 500, every time.
     old = sign_in(client, fake_apple.token()).json()
     add_collection(uuid.UUID(old["user_id"]))
     assert delete_me(client, old["access_token"]).status_code == 200
 
     new = sign_in(client, fake_apple.token())
     assert new.status_code == 200 and new.json()["user_id"] != old["user_id"]
+    assert count_rows("shared_collections") == 0  # no editor: deleted (Q4 A)
+
+
+def shared_content(owner):
+    """A collection the user owns, with an editor who joined, a page and a
+    file of each, and a link the user made."""
+    editor = add_user("editor")
+    collection = add_collection(owner)
+    add_member(collection, owner, "owner")
+    add_member(collection, editor, "editor")
+    mine, theirs = add_page(collection, owner), add_page(collection, editor)
+    add_asset(collection, owner, page_id=mine)
+    kept = add_asset(collection, editor, page_id=theirs)
+    link = add_link(collection, "viewer", created_by=owner)
+    return collection, editor, theirs, kept, link
+
+
+def check_passed_on(collection, editor, theirs, kept, link):
+    assert run_sql("SELECT owner_id FROM shared_collections WHERE id = :c", c=collection) == [(editor,)]
+    assert run_sql("SELECT user_id, role FROM shared_members WHERE collection_id = :c", c=collection) == [
+        (editor, "owner"),
+    ]
+    assert run_sql("SELECT id FROM shared_pages") == [(theirs,)]
+    assert run_sql("SELECT id FROM shared_assets") == [(kept,)]
+    assert count_rows("shared_asset_deletions") == 1
+    assert count_rows("shared_links", "id = :l AND revoked_at IS NOT NULL", l=link) == 1
+
+
+def test_delete_me_then_the_purge_passes_an_owned_collection_on_and_takes_the_rest(client, fake_apple):
+    # DELETE /me marks the account; what it shared stays until the purge
+    # (design 9.1: within the hour), which then runs the sharing purge first.
+    pair = sign_in(client, fake_apple.token()).json()
+    user = uuid.UUID(pair["user_id"])
+    content = shared_content(user)
+    assert delete_me(client, pair["access_token"]).status_code == 200
+    assert run_sql("SELECT owner_id FROM shared_collections") == [(user,)]
+
+    counts = run_purge()
+    assert counts["users"] == 1 and counts["shared_collections_passed"] == 1
+    assert counts["shared_pages_deleted"] == 1 and counts["shared_files_queued"] == 1
+    assert counts["shared_links_revoked"] == 1
+    assert count_rows("users", "id = :u", u=user) == 0
+    check_passed_on(*content)
+
+
+def test_signing_in_again_passes_the_old_accounts_collection_on_and_takes_the_rest(client, fake_apple):
+    old = sign_in(client, fake_apple.token()).json()
+    content = shared_content(uuid.UUID(old["user_id"]))
+    assert delete_me(client, old["access_token"]).status_code == 200
+
+    new = sign_in(client, fake_apple.token())
+    assert new.status_code == 200, new.text
+    assert new.json()["user_id"] != old["user_id"]
+    assert count_rows("users", "id = :u", u=uuid.UUID(old["user_id"])) == 0
+    check_passed_on(*content)

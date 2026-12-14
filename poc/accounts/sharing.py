@@ -2,8 +2,8 @@
 join (collaboration v0, api #174). The collaboration design
 (MiraNote-AI/.github#40), sections 1.1-1.3, 3, 6.2 routes 1-4 and 6-12,
 6.3 and 6.5. Pages and files are in sharing_pages.py (api #175), sync in
-sharing_sync.py (api #176), and the content rules of leave and remove come
-with #177.
+sharing_sync.py (api #176), and what leaves with a person who leaves, is
+removed or deletes their account is in sharing_purge.py (api #177).
 
     GET    /shared/profile                                -> {"display_name"}
     PUT    /shared/profile               {display_name}   -> the same
@@ -63,6 +63,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 import auth
+import sharing_purge
 import storage
 from auth import current_user
 from models import User
@@ -734,8 +735,10 @@ async def delete_member(
     """Oneself: leave (an editor or viewer; the owner names a new owner
     first). Someone else: the owner removes them -- their role becomes
     `removed`, so an old link no longer lets them in -- or, for someone
-    already removed, deletes the row, which lets them join again. Only the
-    membership changes here; what happens to their content is api #177's."""
+    already removed, deletes the row, which lets them join again. Then,
+    in the same transaction, their content leaves the collection with them
+    (Q3, design 9.2; api #177): sharing_purge.purge_user. The links they
+    made stay: they are the collection's links, shared by others too."""
     async with request.app.state.engine.begin() as conn:
         if await _lock_collection(conn, collection_id) is None:
             raise _not_found()
@@ -759,7 +762,11 @@ async def delete_member(
                 await conn.execute(update(members).where(*where).values(role="removed"))
                 event = "removed"
         await _log_changes(conn, collection_id, ("member", member_id))
-    log.info("shared member " + event, extra={"collection_id": str(collection_id), "user_id": str(member_id)})
+        purged = await sharing_purge.purge_user(conn, member_id, collection_id)
+    log.info(
+        "shared member " + event,
+        extra=dict({k: v for k, v in purged.items() if v}, collection_id=str(collection_id), user_id=str(member_id)),
+    )
     return Response(status_code=204)
 
 
