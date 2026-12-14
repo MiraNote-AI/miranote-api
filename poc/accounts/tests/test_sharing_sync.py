@@ -931,8 +931,8 @@ def test_a_failing_step_of_the_hourly_pass_does_not_stop_the_others(monkeypatch)
         return step
 
     monkeypatch.setattr(purge.asyncio, "sleep", fake_sleep)
-    for name in ("run_once", "sweep_shared_files", "prune_shared_feed"):
+    for name in ("purge_accounts", "delete_expired", "sweep_shared_files", "prune_shared_feed"):
         monkeypatch.setattr(purge, name, failing(name))
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(purge.run_forever(None, None))
-    assert done == ["run_once", "sweep_shared_files", "prune_shared_feed"] * 2
+    assert done == ["purge_accounts", "delete_expired", "sweep_shared_files", "prune_shared_feed"] * 2

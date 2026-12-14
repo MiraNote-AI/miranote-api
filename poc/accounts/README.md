@@ -734,9 +734,11 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
 - **The feed prune** (`purge.prune_shared_feed`, api #176), last in the
   hourly pass, in its own transaction: `shared_changes` rows older than 30
   days, except the last change of each page that still exists, and
-  `shared_presence` rows whose `until` has passed. A failure of any of the
-  three steps (purge and retention, file sweep, feed prune) is logged and
-  does not stop the others; `purge.py` as a CLI runs all three.
+  `shared_presence` rows whose `until` has passed. The hourly pass runs
+  four steps, each on its own: the purge (`purge.purge_accounts`, one
+  transaction per account), the retention deletes (`purge.delete_expired`),
+  the file sweep and the feed prune. A failure of one is logged and does
+  not stop the others; `purge.py` as a CLI runs all four.
 - **Client IP** (`sharing.client_ip`). The preview's per-IP limit counts
   `CF-Connecting-IP` when the connection comes from loopback (127.0.0.1
   or ::1) and the header holds one address. The beta's cloudflared runs

@@ -1133,7 +1133,7 @@ def test_a_failing_purge_does_not_stop_the_file_sweep_nor_the_other_way(monkeypa
         raise RuntimeError("down")
 
     monkeypatch.setattr(purge.asyncio, "sleep", fake_sleep)
-    monkeypatch.setattr(purge, "run_once", failing)
+    monkeypatch.setattr(purge, "purge_accounts", failing)
     monkeypatch.setattr(purge, "sweep_shared_files", failing)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(purge.run_forever(None, None))
