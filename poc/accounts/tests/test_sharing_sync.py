@@ -855,17 +855,19 @@ def test_editing_lists_running_presence_of_members(client):
     join_as(client, sam, collection_id)
     join_as(client, lee, collection_id)
     page_id = new_page(client, sam, collection_id)
-    other = new_page(client, lee, collection_id)
+    other = new_page(client, ann, collection_id)  # the owner's: it stays when Lee goes
     cursor = one(sync(client, ann), collection_id)["seq"]
     r = client.put(path(collection_id, "pages", page_id, "presence"), headers=auth(sam), json={"editing": True})
     assert r.status_code == 204
-    # An expired row, and the row of a member removed since.
+    assert client.delete(path(collection_id, "members", lee), headers=auth(ann)).status_code == 204
+    cursor_after = seq_of(collection_id)
+    # An expired row, and a running row of a member removed since. Removal
+    # deletes their rows (api #177); sync must not show one that is left.
     run_sql("INSERT INTO shared_presence (page_id, user_id, until) VALUES (:p, :u, now() - interval '1 second')",
             p=other, u=ann)
     run_sql("INSERT INTO shared_presence (page_id, user_id, until) VALUES (:p, :u, now() + interval '40 seconds')",
             p=other, u=lee)
-    assert client.delete(path(collection_id, "members", lee), headers=auth(ann)).status_code == 204
-    cursor_after = seq_of(collection_id)
+    assert run_sql("SELECT count(*) FROM shared_presence")[0][0] == 3
 
     answer = sync(client, ann, {collection_id: cursor_after})
     c = one(answer, collection_id)
