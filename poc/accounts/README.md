@@ -845,6 +845,7 @@ run:
 
 ```bash
 .venv/bin/python -m sharing_admin show-report <report_id>
+.venv/bin/python -m sharing_admin show-link <link_id>
 .venv/bin/python -m sharing_admin remove-page <page_id>
 .venv/bin/python -m sharing_admin remove-user-content <user_id> [--collection <collection_id>]
 .venv/bin/python -m sharing_admin suspend-user <user_id>
@@ -860,6 +861,12 @@ run:
   15 minutes. It downloads nothing and changes nothing. User text is
   printed quoted, with control and format characters as `\uXXXX`, so it
   cannot move the terminal.
+- **`show-link`** prints an invite link (role, maker, expiry, revoked or
+  not, joins), its collection (title, owner, members, cover) and every page
+  of it (title, mode, author). A report from the share page arrives by
+  email at `SHARE_SAFETY_EMAIL` with only the link id (Share page below);
+  this finds the collection and its pages, to act on with the commands
+  below. It changes nothing.
 - **`remove-page`** deletes the page as route 15 does: its files are queued
   for deletion in R2, the cover is cleared if it was this page, and the
   members' phones drop it at their next sync.
@@ -906,7 +913,8 @@ design section 8, Q6 and Q8. Routes 21-23 of design 6.2:
   Ann". Then "See all N pages in MiraNote", **Get MiraNote**
   (`SHARE_INSTALL_URL`), **Open in MiraNote** (`miranote://s/<token>`) and
   **Report this page** (`mailto:` `SHARE_SAFETY_EMAIL`, with the link id in
-  the body so a report can be traced; wrapped in `<!--email_off-->` so
+  the body so a report can be traced, with `sharing_admin show-link`,
+  Moderation commands above; wrapped in `<!--email_off-->` so
   Cloudflare's email obfuscation leaves it alone).
 - **What it does not show** (design 8.2): no member name but the owner's.
   A page the owner added says "Added by Ann"; anyone else's says "Added by

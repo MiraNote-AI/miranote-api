@@ -4,6 +4,7 @@ member runs these on the server, as purge.py and backfill.py are run, to
 read a report from the moderation channel and act on it.
 
     .venv/bin/python -m sharing_admin show-report <report_id>
+    .venv/bin/python -m sharing_admin show-link <link_id>
     .venv/bin/python -m sharing_admin remove-page <page_id>
     .venv/bin/python -m sharing_admin remove-user-content <user_id> [--collection <collection_id>]
     .venv/bin/python -m sharing_admin suspend-user <user_id>
@@ -14,6 +15,9 @@ read a report from the moderation channel and act on it.
   reported user and page, the page's elements, and a 15-minute presigned
   GET URL for each of the page's files. It downloads nothing and changes
   nothing. Without the R2 settings the files are listed without URLs.
+- show-link prints an invite link, its collection and the collection's
+  pages: a report emailed from the share page (share_site.py, api #179)
+  carries only the link id.
 - remove-page deletes a page as its owner would (route 15): its files are
   queued for deletion in R2 and the members' phones drop it at their next
   sync.
@@ -68,6 +72,8 @@ profiles = sharing.profiles
 collections = sharing.collections
 pages = sharing.pages
 assets = sharing.assets
+links = sharing.links
+members = sharing.members
 
 NOT_FOUND = 1
 
@@ -218,6 +224,46 @@ async def show_report(conn: AsyncConnection, store: Optional[storage.Storage], r
     return 0
 
 
+async def show_link(conn: AsyncConnection, link_id: uuid.UUID, out: TextIO) -> int:
+    link = (await conn.execute(select(links).where(links.c.id == link_id))).one_or_none()
+    if link is None:
+        print("no link {}".format(link_id), file=sys.stderr)
+        return NOT_FOUND
+    if link.revoked_at is not None:
+        state = "revoked " + _when(link.revoked_at)
+    elif link.expires_at <= dt.datetime.now(dt.timezone.utc):
+        state = "expired"
+    else:
+        state = "live"
+    print("link {}: {}, made {} by {}, expires {}, {}, {} join(s)".format(
+        link.id, link.role, _when(link.created_at), link.created_by or "none", _when(link.expires_at), state,
+        link.join_count), file=out)
+    collection = (
+        await conn.execute(select(collections).where(collections.c.id == link.collection_id))
+    ).one()
+    active = (
+        await conn.execute(
+            select(func.count()).select_from(members).where(
+                members.c.collection_id == collection.id, members.c.role.in_(sharing.ACTIVE_ROLES)
+            )
+        )
+    ).scalar_one()
+    print("collection {}: {}, owner {}, {} member(s), cover {}".format(
+        collection.id, _shown(collection.title), collection.owner_id, active,
+        collection.cover_page_id or "none (the newest snapshot)"), file=out)
+    rows = (
+        await conn.execute(
+            select(pages.c.id, pages.c.title, pages.c.mode, pages.c.author_id)
+            .where(pages.c.collection_id == collection.id)
+            .order_by(pages.c.created_at, pages.c.id)
+        )
+    ).all()
+    print("  pages: {}".format(len(rows)), file=out)
+    for row in rows:
+        print("    page {}: {}, {}, author {}".format(row.id, _shown(row.title), row.mode, row.author_id), file=out)
+    return 0
+
+
 # --- the commands that change something -----------------------------------------------
 
 
@@ -333,6 +379,8 @@ def parser() -> argparse.ArgumentParser:
     sub = top.add_subparsers(dest="command", required=True)
     one = sub.add_parser("show-report", help="print a report, its page and 15-minute URLs of the page's files")
     one.add_argument("report_id", type=uuid.UUID)
+    one = sub.add_parser("show-link", help="print an invite link, its collection and its pages")
+    one.add_argument("link_id", type=uuid.UUID)
     one = sub.add_parser("remove-page", help="delete a page and queue its files")
     one.add_argument("page_id", type=uuid.UUID)
     one = sub.add_parser("remove-user-content", help="take a user's pages, elements and files out")
@@ -356,6 +404,8 @@ async def run(argv: List[str], engine: AsyncEngine, store: Optional[storage.Stor
     async def command(conn: AsyncConnection) -> int:
         if args.command == "show-report":
             return await show_report(conn, store, args.report_id, out)
+        if args.command == "show-link":
+            return await show_link(conn, args.link_id, out)
         if args.command == "remove-page":
             return await remove_page(conn, args.page_id, out)
         if args.command == "remove-user-content":

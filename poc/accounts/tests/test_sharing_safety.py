@@ -835,6 +835,30 @@ def test_show_report_without_storage_or_with_the_page_gone(client, r2, capsys):
     assert capsys.readouterr().err == "no report {}\n".format(unknown)
 
 
+def test_show_link_traces_a_report_emailed_from_the_share_page(client, capsys):
+    # The share page's Report (api #179) is an email with the link id only.
+    collection_id, users, link_id = party(client)
+    first = own_page(client, users["editor"], collection_id)
+    second = own_page(client, users["owner"], collection_id)
+    code, out = admin("show-link", link_id)
+    assert code == 0
+    lines = out.splitlines()
+    assert lines[0].startswith("link {}: editor, made 20".format(link_id))
+    assert lines[0].endswith(", live, 0 join(s)")
+    assert lines[1:] == [
+        'collection {}: "Lisbon, May", owner {}, 4 member(s), cover none (the newest snapshot)'.format(
+            collection_id, users["owner"]),
+        "  pages: 2",
+        '    page {}: "Tram 28", own, author {}'.format(first, users["editor"]),
+        '    page {}: "Tram 28", own, author {}'.format(second, users["owner"]),
+    ]
+    run_sql("UPDATE shared_links SET revoked_at = now() WHERE id = :l", l=link_id)
+    assert ", revoked 20" in admin("show-link", link_id)[1].splitlines()[0]
+    unknown = uuid.uuid4()
+    assert admin("show-link", unknown) == (1, "")
+    assert capsys.readouterr().err == "no link {}\n".format(unknown)
+
+
 def test_remove_page_deletes_it_as_route_15_does(client, r2, capsys):
     s = reported_page(client, r2)
     run_sql("UPDATE shared_collections SET cover_page_id = :p WHERE id = :c", p=s.page_id, c=s.collection_id)
