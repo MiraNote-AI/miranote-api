@@ -340,11 +340,12 @@ def test_the_first_purge_pass_runs_a_minute_after_start_then_hourly(monkeypatch)
         if len(sleeps) == 3:
             raise asyncio.CancelledError
 
-    async def fake_run_once(engine, now):
+    async def fake_purge_accounts(engine):
         runs.append(len(sleeps))
+        return {}
 
     monkeypatch.setattr(purge.asyncio, "sleep", fake_sleep)
-    monkeypatch.setattr(purge, "run_once", fake_run_once)
+    monkeypatch.setattr(purge, "purge_accounts", fake_purge_accounts)
     with pytest.raises(asyncio.CancelledError):
         asyncio.run(purge.run_forever(None))
     assert sleeps == [60, 3600, 3600]

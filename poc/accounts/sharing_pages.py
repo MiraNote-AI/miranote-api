@@ -541,9 +541,15 @@ async def get_page(
         ).one_or_none()
     if page is None:
         raise sharing._not_found()
+    return page_answer(page, page.seq or 0)
+
+
+def page_answer(page: Any, seq: int) -> Dict[str, Any]:
+    """A page as route 14 and sync (api #176) answer it; `seq` is the
+    change number that last wrote it."""
     return {
         "id": str(page.id),
-        "seq": page.seq or 0,
+        "seq": seq,
         "deleted": False,
         "mode": page.mode,
         "author_id": str(page.author_id),

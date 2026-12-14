@@ -26,6 +26,14 @@ number of times, in any order, on any number of hosts.
   call), and a key leaves the queue only once R2 confirms it. Without
   storage, or when R2 fails, the queue waits for the next pass; nothing
   else fails.
+- The sync feed (api #176), last, in its own transaction:
+  shared_changes rows older than 30 days, except the last change of each
+  page that still exists, and shared_presence rows whose `until` has
+  passed.
+
+The hourly pass (run_forever) runs these as four steps -- the purge, the
+retention deletes, the file sweep, the feed prune -- and a failure of one
+is logged and does not stop the others. purge.py as a CLI runs all four.
 
     .venv/bin/python purge.py      one run now, prints the counts
 """
@@ -124,7 +132,7 @@ async def purge_deleted_accounts(conn: AsyncConnection, *where: Any) -> List[uui
     """Delete the accounts marked for deletion (narrowed by `where`), in the
     caller's transaction; returns their ids. Sign-in uses it for one
     account; the hourly pass gives each account its own transaction
-    (run_once)."""
+    (purge_accounts)."""
     marked = (
         await conn.execute(
             select(users.c.id).where(users.c.deletion_requested_at.is_not(None), *where).order_by(users.c.id)
@@ -133,11 +141,10 @@ async def purge_deleted_accounts(conn: AsyncConnection, *where: Any) -> List[uui
     return [user_id for user_id in marked if await purge_account(conn, user_id) is not None]
 
 
-async def run_once(engine: AsyncEngine, now: dt.datetime) -> Dict[str, int]:
-    """One purge and retention pass: each marked account in its own
-    transaction, then the retention deletes in one. Returns rows per table,
-    the accounts that could not be purged (users_failed), and what the
-    accounts held in shared collections (sharing_purge.COUNTS)."""
+async def purge_accounts(engine: AsyncEngine) -> Dict[str, int]:
+    """The purge step: each marked account in its own transaction. Returns
+    the accounts purged (users), those that could not be (users_failed),
+    and what they held in shared collections (sharing_purge.COUNTS)."""
     counts = {"users": 0, "users_failed": 0}
     shared = sharing_purge.new_counts()
     async with engine.connect() as conn:
@@ -158,10 +165,25 @@ async def run_once(engine: AsyncEngine, now: dt.datetime) -> Dict[str, int]:
             counts["users"] += 1
             for name, value in done.items():
                 shared[name] += value
-    async with engine.begin() as conn:
-        for table, stmt in _retention(now).items():
-            counts[table] = (await conn.execute(stmt)).rowcount
     counts.update(shared)
+    return counts
+
+
+async def delete_expired(engine: AsyncEngine, now: dt.datetime) -> Dict[str, int]:
+    """The retention step: rows past their period, in one transaction;
+    rows per table."""
+    async with engine.begin() as conn:
+        return {table: (await conn.execute(stmt)).rowcount for table, stmt in _retention(now).items()}
+
+
+async def run_once(engine: AsyncEngine, now: dt.datetime) -> Dict[str, int]:
+    """The purge, then the retention deletes (purge.py as a CLI, the tests;
+    run_forever runs the two as separate steps). Returns rows per table,
+    users_failed and sharing_purge.COUNTS."""
+    accounts = await purge_accounts(engine)
+    counts = {"users": accounts["users"], "users_failed": accounts["users_failed"]}
+    counts.update(await delete_expired(engine, now))
+    counts.update((name, accounts[name]) for name in sharing_purge.COUNTS)
     log.info("purge run", extra=counts)
     return counts
 
@@ -256,24 +278,64 @@ async def sweep_shared_files(
     return counts
 
 
+FEED_KEEP = dt.timedelta(days=30)  # shared_changes (collaboration design 5.1)
+
+# Changes older than FEED_KEEP, except the last change of each page that
+# still exists: sync takes a page's `seq` from it, and a resync's pages
+# are the live pages whose last change is after the cursor (api #176).
+_PRUNE_FEED = (
+    "WITH latest AS ("
+    " SELECT l.collection_id, max(l.seq) AS seq FROM shared_changes l"
+    " JOIN shared_pages p ON p.id = l.ref_id AND p.collection_id = l.collection_id"
+    " WHERE l.kind = 'page' GROUP BY l.collection_id, l.ref_id) "
+    "DELETE FROM shared_changes c WHERE c.at < :t "
+    "AND NOT EXISTS (SELECT 1 FROM latest k WHERE k.collection_id = c.collection_id AND k.seq = c.seq)"
+)
+
+
+async def prune_shared_feed(engine: AsyncEngine, now: dt.datetime) -> Dict[str, int]:
+    """The sync step of the hourly pass (api #176), in its own transaction:
+    feed rows older than FEED_KEEP (each live page keeps its last change)
+    and presence rows whose `until` has passed. A cursor older than a
+    pruned change gets a resync (sharing_sync.py)."""
+    async with engine.begin() as conn:
+        counts = {
+            "shared_changes": (await conn.execute(text(_PRUNE_FEED), {"t": now - FEED_KEEP})).rowcount,
+            "shared_presence": (
+                await conn.execute(text("DELETE FROM shared_presence WHERE until < :now"), {"now": now})
+            ).rowcount,
+        }
+    log.info("shared feed pruned", extra=counts)
+    return counts
+
+
 async def run_forever(engine: AsyncEngine, store: Optional[storage.Storage] = None) -> None:
     """main.py runs this for the service's lifetime: FIRST_PURGE_DELAY
-    after start, then every PURGE_INTERVAL. Each pass is the purge and
-    retention, then the shared-file sweep; a failure of either is logged,
-    does not stop the other, and is retried at the next pass."""
+    after start, then every PURGE_INTERVAL. Each pass runs four steps, each
+    on its own: the purge (one transaction per account), the retention
+    deletes, the shared-file sweep, then the feed prune. A failure of one
+    is logged, does not stop the others, and is retried at the next pass."""
     delay = FIRST_PURGE_DELAY
     while True:
         await asyncio.sleep(delay.total_seconds())
         delay = PURGE_INTERVAL
         now = dt.datetime.now(dt.timezone.utc)
         try:
-            await run_once(engine, now)
+            log.info("purge run", extra=await purge_accounts(engine))
         except Exception as exc:  # noqa: BLE001 -- the next run retries
             log.warning("purge run failed", extra={"error": type(exc).__name__})
+        try:
+            log.info("retention run", extra=await delete_expired(engine, now))
+        except Exception as exc:  # noqa: BLE001 -- the next run retries
+            log.warning("retention run failed", extra={"error": type(exc).__name__})
         try:
             await sweep_shared_files(engine, store, now)
         except Exception as exc:  # noqa: BLE001 -- the next run retries
             log.warning("shared file sweep failed", extra={"error": type(exc).__name__})
+        try:
+            await prune_shared_feed(engine, now)
+        except Exception as exc:  # noqa: BLE001 -- the next run retries
+            log.warning("shared feed prune failed", extra={"error": type(exc).__name__})
 
 
 async def _main() -> int:
@@ -282,6 +344,7 @@ async def _main() -> int:
         now = dt.datetime.now(dt.timezone.utc)
         counts = await run_once(engine, now)
         swept = await sweep_shared_files(engine, storage.from_config(), now)
+        pruned = await prune_shared_feed(engine, now)
     finally:
         await engine.dispose()
     for table, count in counts.items():
@@ -291,6 +354,8 @@ async def _main() -> int:
             print("{}: {} row(s) deleted".format(table, count))
     for step, count in swept.items():
         print("{}: {}".format(step, count))
+    for table, count in pruned.items():
+        print("{}: {} row(s) pruned".format(table, count))
     return 0
 
 

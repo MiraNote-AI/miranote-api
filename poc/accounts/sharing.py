@@ -1,9 +1,9 @@
 """Shared collections: profiles, collections, members, invite links and
 join (collaboration v0, api #174). The collaboration design
 (MiraNote-AI/.github#40), sections 1.1-1.3, 3, 6.2 routes 1-4 and 6-12,
-6.3 and 6.5. Pages and files are in sharing_pages.py (api #175), sync
-comes with #176, and what leaves with a person who leaves, is removed or
-deletes their account is in sharing_purge.py (api #177).
+6.3 and 6.5. Pages and files are in sharing_pages.py (api #175), sync in
+sharing_sync.py (api #176), and what leaves with a person who leaves, is
+removed or deletes their account is in sharing_purge.py (api #177).
 
     GET    /shared/profile                                -> {"display_name"}
     PUT    /shared/profile               {display_name}   -> the same
@@ -31,7 +31,8 @@ limit, link fetches and resets against each other, and every membership
 change against the others.
 
 The rate limits (design 6.5) are in this process's memory (A5): a second
-machine has its own. The preview's per-IP limit takes the address from
+machine has its own. Every signed-in /shared/* call counts against 300 a
+minute per user (count_call, api #176). The preview's per-IP limit takes the address from
 cloudflared's header on loopback only (client_ip). The counts behind the
 collection limits come from the database. Tokens never reach a log line
 (main.py writes the preview's path without it).
@@ -80,6 +81,8 @@ from sharing_models import (
 log = logging.getLogger("accounts.sharing")
 
 router = APIRouter()
+# The preview (route 11): public, so outside the per-user call limit.
+public_router = APIRouter()
 
 users = User.__table__
 profiles = SharedProfile.__table__
@@ -272,6 +275,7 @@ JOINS_PER_HOUR = 30
 RESETS_PER_DAY = 20
 LOOKUPS_PER_MINUTE = 60
 WRITES_PER_MINUTE = 60  # page writes (api #175)
+CALLS_PER_MINUTE = 300  # every signed-in /shared/* call, sync included (api #176)
 
 
 class Limits:
@@ -284,6 +288,8 @@ class Limits:
         # Per user: routes 13, 15 and 16. Not 17: file registrations are
         # bounded by the file sizes and the quota (api #175).
         self.writes = RateLimiter(WRITES_PER_MINUTE, 60, clock)
+        # Per user, every route that needs one (count_call).
+        self.calls = RateLimiter(CALLS_PER_MINUTE, 60, clock)
 
 
 def _limit(limiter: RateLimiter, key: str) -> None:
@@ -292,6 +298,16 @@ def _limit(limiter: RateLimiter, key: str) -> None:
         raise ShareError(
             429, "rate_limited", "Too many requests; try again later.", headers={"Retry-After": str(retry_after)}
         )
+
+
+async def count_call(request: Request, user_id: uuid.UUID = Depends(current_user)) -> None:
+    """300 calls a minute per user across the /shared/* routes (design
+    6.5). main.py puts it on every sharing router but the public preview's
+    (public_router), which counts per IP instead. FastAPI runs current_user
+    once per request: the route's own Depends(current_user) reuses it. It
+    runs before the body is read, so every call of a signed-in user counts,
+    refused ones too; a call over the limit is not counted."""
+    _limit(request.app.state.share_limits.calls, str(user_id))
 
 
 # cloudflared runs on the same Mac as the service and connects from here.
@@ -549,13 +565,40 @@ async def get_profile(request: Request, user_id: uuid.UUID = Depends(current_use
 
 @router.put("/shared/profile")
 async def put_profile(body: ProfileBody, request: Request, user_id: uuid.UUID = Depends(current_user)):
+    """A new name writes one `member` change in each collection where the
+    caller is owner, editor or viewer, so the other members' next sync
+    brings it (api #176). Those collections are locked first, in id order,
+    then the profile row, so two renames run one after the other."""
     name = _valid_name(body.display_name)
     stmt = pg_insert(profiles).values(user_id=user_id, display_name=name)
     stmt = stmt.on_conflict_do_update(
         index_elements=[profiles.c.user_id], set_={"display_name": name, "updated_at": func.now()}
     )
     async with request.app.state.engine.begin() as conn:
+        mine = members.c.user_id == user_id, members.c.role.in_(ACTIVE_ROLES)
+        locked = (
+            await conn.execute(
+                select(collections.c.id)
+                .where(collections.c.id.in_(select(members.c.collection_id).where(*mine)))
+                .order_by(collections.c.id)
+                .with_for_update(key_share=True)
+            )
+        ).scalars().all()
+        old = (
+            await conn.execute(select(profiles.c.display_name).where(profiles.c.user_id == user_id).with_for_update())
+        ).scalar_one_or_none()
         await conn.execute(stmt)
+        if old != name and locked:
+            # The roles again, under the locks.
+            still = set(
+                (
+                    await conn.execute(
+                        select(members.c.collection_id).where(*mine, members.c.collection_id.in_(locked))
+                    )
+                ).scalars()
+            )
+            for collection_id in [c for c in locked if c in still]:
+                await _log_changes(conn, collection_id, ("member", user_id))
     return {"display_name": name}
 
 
@@ -879,7 +922,7 @@ async def _optional_user(request: Request, authorization: Optional[str]) -> Opti
         return None
 
 
-@router.get("/shared/links/{token}")
+@public_router.get("/shared/links/{token}")
 async def preview_link(token: str, request: Request, authorization: Optional[str] = Header(None)):
     """Public, auth optional. The collection's title, owner name, counts
     and cover image for the join sheet, and whether the caller is already a
