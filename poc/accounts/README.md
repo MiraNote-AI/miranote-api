@@ -15,7 +15,8 @@ off unless `TASTE_EVENTS_ENABLED=1`. Collaboration v0 (api #173): the
 `sharing_models.py`. api #174: the profile, collection, member, invite link
 and join routes under `/shared/*` (`sharing.py`, Sharing API below). api
 #175: shared pages and their files in R2 (`sharing_pages.py`, `storage.py`),
-and the hourly sweep of unused files (`purge.py`). Sync comes with api #176.
+and the hourly sweep of unused files (`purge.py`). api #176: the sync feed
+(`sharing_sync.py`) and the hourly prune of its old changes (`purge.py`).
 
 Stack: FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 17.
 Only standard Postgres, written for a transaction-mode pooler (no statement
@@ -177,7 +178,8 @@ files is kept as in the `shared_*` rows below (collaboration design, section
 | Backups | | not rewritten | Neon restore window (6 h on Free, 7 days on Launch) + nightly `pg_dump` in R2, 30 days | recovery |
 | `shared_*` rows (pages, members, links, profiles) | kept | deleted at once by the request or within the hourly pass | -- | sharing |
 | Shared files (R2) | kept | queued, then deleted in the hourly pass | -- | sharing |
-| `shared_changes` (ids only, no content) | kept 30 days | | 30 days | sync |
+| `shared_changes` (ids only, no content) | kept 30 days, except the last change of each page that exists | | 30 days | sync |
+| `shared_presence` (who is editing a page) | kept 45 s from the last `editing: true` | | deleted in the hourly pass once expired | sync |
 | `shared_reports` | kept | user ids set to null | 1 year | safety review, legal holds |
 
 So deleted data is gone from every copy within 30 days of the purge. The
@@ -193,9 +195,10 @@ reports. The page and file routes and the R2 deletes (api #175) exist
 too: a deleted page or collection has its files' keys queued at once, and
 the hourly pass deletes them in R2, together with files no page has used
 for 7 days and uploads never saved in a page after 24 hours (Sharing API,
-Files). Not built yet: the sharing purge (api #177: it deletes the
-account's pages and files and passes its collections on) and the 30-day
-prune of `shared_changes`. Until #177 lands, an account that owns a
+Files). The hourly pass also prunes `shared_changes` and expired
+`shared_presence` rows (api #176, Sharing API, Sync). Not built yet: the
+sharing purge (api #177: it deletes the account's pages and files and
+passes its collections on). Until #177 lands, an account that owns a
 collection or wrote a shared page or file cannot be purged: the purge and
 retention step of the hourly pass fails as a whole (the shared-file sweep
 still runs), and signing in again with its Apple ID fails
@@ -473,8 +476,9 @@ Shared collections (collaboration v0, api #174): `sharing.py`, design
 sections 1.1-1.3, 3, 6.2 routes 1-4 and 6-12, 6.3 and 6.5 of the
 [collaboration design](https://github.com/MiraNote-AI/.github/issues/40#issuecomment-7521404752).
 Pages and files (api #175): `sharing_pages.py` and `storage.py`, design 2,
-4.1-4.3, 6.2 routes 13-18, 6.3-6.5. Sync (#176) and the content rules of
-leave, remove and account deletion (#177) come later.
+4.1-4.3, 6.2 routes 13-18, 6.3-6.5. Sync (api #176): `sharing_sync.py`,
+design 5.1, 5.3, 2.3, 6.2 route 5 and 6.5. The content rules of leave,
+remove and account deletion (#177) come later.
 
 **Order (from the review of #173).** `shared_collections.owner_id`,
 `shared_pages.author_id` and `shared_assets.uploader_id` have no cascade,
@@ -490,6 +494,7 @@ purge step.
 | 2 | `PUT /shared/profile` | user | `{"display_name"}` | `{"display_name"}`; 422 `invalid_name` |
 | 3 | `PUT /shared/collections/{id}` | user | `{"title"}` | 201 created (the caller is owner) / 200 renamed (owner): the collection; 409 `collection_limit`; 422 `invalid_title` |
 | 4 | `DELETE /shared/collections/{id}` | owner | | 204; the files' R2 keys are queued |
+| 5 | `POST /shared/sync` | user | `{"cursors": {"<collection_id>": <seq>}}` | `{"collections": [...], "removed": [{"id", "why"}], "blocked_user_ids", "server_time"}` (Sync below); 422 `invalid_request`; 429 |
 | 6 | `PATCH /shared/collections/{id}/members/{user_id}` | owner | `{"role": "editor" \| "viewer"}` | the member; 409 `owner_must_transfer` (own role), `collection_full`, `collection_limit`; 422 `invalid_role` |
 | 7 | `DELETE /shared/collections/{id}/members/{user_id}` | self / owner | | 204: leave (self; the owner gets 409 `owner_must_transfer`) or remove (owner) |
 | 8 | `POST /shared/collections/{id}/owner` | owner | `{"user_id"}` | `{"collection_id", "owner_id", "role": "editor"}`; 409 `not_an_editor`, `collection_limit` |
@@ -556,7 +561,51 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   `page` change (`ref_id` = the page id), into `shared_changes`. Each
   takes the next `seq` with `UPDATE shared_collections SET seq = seq + 1`
   in the same transaction (design 4.1). A request that changes nothing
-  writes nothing. Links are not in the feed.
+  writes nothing. Links are not in the feed. A new display name (route 2)
+  writes a `member` change in each collection where the user is owner,
+  editor or viewer, so the other members' next sync brings it (api #176).
+  The hourly pass deletes changes older than 30 days, except the last
+  change of each page that still exists (Sync below).
+- **Sync** (route 5, `sharing_sync.py`, api #176; design 5.1, 2.3). The
+  phone sends the `seq` of its last answer for each collection it has, and
+  gets, for every collection where it is owner, editor or viewer:
+  `{"id", "title", "owner_id", "cover_page_id", "role", "seq", "members",
+  "pages", "has_more", "resync", "page_ids", "editing"}`.
+  - `seq` is the next cursor: the collection's last change, or with
+    `has_more` the `seq` of the last page in this answer.
+  - `pages`: each page written or deleted after the cursor, once, in `seq`
+    order, at most 200: a page as route 14 answers it, with the `seq` of the
+    change that last wrote it, or `{"id", "seq", "deleted": true}`.
+  - `members` (owner, editor, viewer; `removed` rows are not listed) when a
+    `member` change is after the cursor, on cursor 0 and on a resync;
+    otherwise `null`.
+  - A collection the phone sends no cursor for (just joined) is answered
+    from 0, in full. A cursor the server has not reached is answered as a
+    resync from 0.
+  - `resync: true` with `page_ids` (every page of the collection) when a
+    change after the cursor was pruned. The phone drops the pages not
+    listed; `pages` still holds only the live pages written after the
+    cursor, 200 at a time, and the continuation moves on. The prune keeps
+    the last change of every page that exists, so each page keeps its
+    `seq` (route 14's too) and a resync always knows which pages to send.
+  - `editing`: `{"page_id", "user_id", "until"}` for each presence row still
+    running, of a member still in.
+  - The docs of one answer stay under 8 MB (`ANSWER_BYTES`): past it, a
+    collection says `has_more` with what fit, maybe nothing (its `seq` is
+    then the cursor sent). The first page of an answer always goes.
+
+  `removed` answers each cursor of a collection the caller is no longer in:
+  `deleted` when the collection is gone (its feed went with it; also an id
+  the server never had), `removed` when the caller's row has the role
+  `removed`, `left` when there is no row (they left, or the owner let a
+  removed member back in by deleting the row). The app shows a notice for
+  `removed` and `deleted`, not for `left` (design 5.3).
+  `blocked_user_ids` are the users the caller blocked; their pages still
+  come (design 11). `server_time` is UTC with milliseconds, like
+  `editing.until`. Cursor keys are uuids in either case, values 0 to
+  2^63 - 1, at most 500 keys (else 422 `invalid_request`). The answer is
+  read in one `REPEATABLE READ, READ ONLY` transaction, so a page and its
+  `seq` agree.
 - **Concurrency.** Every write locks the collection's row first, then
   checks the caller's role, then writes. So two joins near the limit, a
   join and a reset of its link, and two owner actions at once run one
@@ -564,7 +613,10 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
 - **Limits** (design 6.5). Counted in the database: 50 owned and 100
   joined (editor or viewer) collections per user, 409 `collection_limit`;
   10 members, 409 `collection_full`; 1,000 pages, 409 `page_limit`.
-  Rate limits, 429 `rate_limited` with `Retry-After` (seconds): 30 joins
+  Rate limits, 429 `rate_limited` with `Retry-After` (seconds): 300 calls
+  a minute per user across every `/shared/*` route but the preview, sync
+  included (counted before the body is read, so refused calls count too;
+  `sharing.count_call`, api #176), 30 joins
   an hour and 20 link resets a day per user, 60 previews a minute per IP,
   60 writes a minute per user (routes 13, 15 and 16 together; file
   registrations are not counted, since the per-file sizes and the quota
@@ -647,6 +699,12 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   queue) waits, and its upload is not deleted. An object PUT after its
   collection or page was deleted has no row: the bucket's lifecycle rule
   (api #180) is the backstop.
+- **The feed prune** (`purge.prune_shared_feed`, api #176), last in the
+  hourly pass, in its own transaction: `shared_changes` rows older than 30
+  days, except the last change of each page that still exists, and
+  `shared_presence` rows whose `until` has passed. A failure of any of the
+  three steps (purge and retention, file sweep, feed prune) is logged and
+  does not stop the others; `purge.py` as a CLI runs all three.
 - **Client IP** (`sharing.client_ip`). The preview's per-IP limit counts
   `CF-Connecting-IP` when the connection comes from loopback (127.0.0.1
   or ::1) and the header holds one address. The beta's cloudflared runs
