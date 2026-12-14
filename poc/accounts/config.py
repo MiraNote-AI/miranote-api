@@ -105,6 +105,29 @@ def share_link_key() -> bytes:
     return key.encode()
 
 
+# The R2 bucket of shared files (collaboration design 6.4, api #175):
+# the bucket's S3 endpoint for the `us` jurisdiction
+# (https://<account_id>.us.r2.cloudflarestorage.com), the bucket, and a
+# token scoped to it (Object Read & Write). Optional: without all four the
+# file routes answer 503 storage_unavailable and the rest of the service
+# runs (storage.from_config).
+R2_SETTINGS = ("R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY")
+
+
+def r2_settings() -> Optional[dict]:
+    """The four R2 settings, or None when any is unset. Read per call.
+    Never logs or returns a value in an error."""
+    values = {name: os.getenv(name, "").strip() for name in R2_SETTINGS}
+    if not all(values.values()):
+        return None
+    return {
+        "endpoint": values["R2_ENDPOINT"],
+        "bucket": values["R2_BUCKET"],
+        "access_key_id": values["R2_ACCESS_KEY_ID"],
+        "secret_access_key": values["R2_SECRET_ACCESS_KEY"],
+    }
+
+
 # Tier 2 taste events (design 4.2). POST /events answers 404 unless this is
 # 1, so nothing is collected before the privacy policy and App Privacy
 # label say so.
