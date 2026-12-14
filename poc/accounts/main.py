@@ -16,7 +16,8 @@ daily-capped too (/usage/reserve_beta, caps in budget.py) while the AI
 services run with METER_BETA_TOKENS on. Collaboration v0 (api #174):
 shared collections, members, invite links and join (sharing.py); api
 #175: shared pages and files on R2 (sharing_pages.py, storage.py), whose
-unused files the hourly pass deletes (purge.py).
+unused files the hourly pass deletes (purge.py); api #176: the sync feed
+(sharing_sync.py), whose old changes the hourly pass prunes.
 
     GET /health -> {"status", "db"}; 503 when the database does not answer
     /auth/*, /.well-known/jwks.json, /me, DELETE /me -> see auth.py
@@ -24,7 +25,7 @@ unused files the hourly pass deletes (purge.py).
         /me/usage -> see usage.py
     /subscriptions/sync, /appstore/notifications -> see subscriptions.py
     /events, /me/preferences -> see taste.py
-    /shared/* -> see sharing.py and sharing_pages.py
+    /shared/* -> see sharing.py, sharing_pages.py and sharing_sync.py
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ import time
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -53,6 +54,7 @@ import db
 import purge
 import sharing
 import sharing_pages
+import sharing_sync
 import storage
 import subscriptions
 import taste
@@ -160,8 +162,13 @@ app.include_router(auth.router)
 app.include_router(usage.router)
 app.include_router(subscriptions.router)
 app.include_router(taste.router)
-app.include_router(sharing.router)
-app.include_router(sharing_pages.router)
+# 300 calls a minute per user across /shared/* (design 6.5, api #176); the
+# public preview counts per IP instead.
+_SHARED_CALLS = [Depends(sharing.count_call)]
+app.include_router(sharing.router, dependencies=_SHARED_CALLS)
+app.include_router(sharing.public_router)
+app.include_router(sharing_pages.router, dependencies=_SHARED_CALLS)
+app.include_router(sharing_sync.router, dependencies=_SHARED_CALLS)
 app.add_exception_handler(sharing.ShareError, sharing.share_error_handler)
 
 
