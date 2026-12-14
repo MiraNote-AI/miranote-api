@@ -14,6 +14,7 @@ import jwt
 import pytest
 from cryptography.hazmat.primitives.serialization import load_pem_private_key
 from fastapi.testclient import TestClient
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.pool import NullPool
 
 import apple
@@ -24,6 +25,19 @@ import purge
 import tokens
 from tests.conftest import INTERNAL_SECRET, TEST_URL, new_ec_key_pem, run_sql
 from tests.test_auth import BUNDLE_ID, FakeApple, me, refresh, sign_in
+from tests.test_sharing_constraints import (
+    add_asset,
+    add_block,
+    add_collection,
+    add_link,
+    add_member,
+    add_page,
+    add_presence,
+    add_profile,
+    add_report,
+    add_user,
+    count_rows,
+)
 from tests.test_subscriptions import add_chain, api, configured, fake, row, sync  # noqa: F401 -- fixtures
 
 SIWA_KEY_ID = "SIWAKEY123"
@@ -332,3 +346,90 @@ def test_the_first_purge_pass_runs_a_minute_after_start_then_hourly(monkeypatch)
         asyncio.run(purge.run_forever(None))
     assert sleeps == [60, 3600, 3600]
     assert runs == [1, 2]
+
+
+# --- The purge and the sharing tables (api #173) ------------------------------
+
+
+# No cascade from shared_collections.owner_id, shared_pages.author_id or
+# shared_assets.uploader_id: the sharing purge (api #177) handles them first.
+GAP_177 = pytest.mark.xfail(
+    strict=True,
+    raises=IntegrityError,
+    reason="known gap until the sharing purge (api #177): no cascade from shared_collections.owner_id, "
+    "shared_pages.author_id or shared_assets.uploader_id",
+)
+
+
+def mark_deleted(user_id):
+    run_sql("UPDATE users SET deletion_requested_at = now() WHERE id = :u", u=user_id)
+
+
+def test_purge_deletes_a_user_who_owns_no_shared_rows(clean_db):
+    # A member of someone else's collection, with a profile, blocks both
+    # ways, a link they made, reports by and about them and presence on a
+    # page made together: the foreign keys take or pseudonymize all of it.
+    owner, leaver = add_user("owner"), add_user("leaver")
+    collection = add_collection(owner)
+    add_member(collection, owner, "owner")
+    add_member(collection, leaver, "editor")
+    add_profile(owner, "Ann")
+    add_profile(leaver, "Sam")
+    add_block(leaver, owner)
+    add_block(owner, leaver)
+    add_link(collection, "editor", created_by=leaver)
+    add_presence(add_page(collection, owner, "together"), leaver)
+    add_report(collection, reporter_id=leaver, reported_user_id=owner)
+    add_report(collection, reporter_id=owner, reported_user_id=leaver)
+    mark_deleted(leaver)
+
+    assert run_purge()["users"] == 1
+    assert run_sql("SELECT id FROM users") == [(owner,)]
+    for table, column in [
+        ("shared_members", "user_id"),
+        ("shared_profiles", "user_id"),
+        ("shared_presence", "user_id"),
+        ("shared_blocks", "blocker_id"),
+        ("shared_blocks", "blocked_id"),
+        ("shared_links", "created_by"),
+        ("shared_reports", "reporter_id"),
+        ("shared_reports", "reported_user_id"),
+    ]:
+        assert count_rows(table, "{} = :u".format(column), u=leaver) == 0, (table, column)
+    assert count_rows("shared_links") == 1 and count_rows("shared_reports") == 2
+    assert count_rows("shared_collections") == 1 and count_rows("shared_pages") == 1
+    assert set(run_purge().values()) == {0}
+
+
+@GAP_177
+@pytest.mark.parametrize("holds", ["owner_id", "author_id", "uploader_id"])
+def test_purge_deletes_a_user_who_owns_a_collection_or_wrote_a_page_or_file(clean_db, holds):
+    """Today the purge's delete of such a user fails on that key, and the
+    failure rolls back the whole pass: the other marked accounts and the
+    retention deletes wait with it, every hour, until api #177 lands. No
+    route writes these tables yet; #177 must land before one does."""
+    owner, writer, other = add_user("owner"), add_user("writer"), add_user("other")
+    collection = add_collection(owner)
+    add_member(collection, owner, "owner")
+    add_member(collection, writer, "editor")
+    if holds == "author_id":
+        add_page(collection, writer)
+    elif holds == "uploader_id":
+        add_asset(collection, writer)
+    mark_deleted(owner if holds == "owner_id" else writer)
+    mark_deleted(other)
+
+    assert run_purge()["users"] == 2
+    assert count_rows("users", "deletion_requested_at IS NOT NULL") == 0
+
+
+@GAP_177
+def test_signing_in_again_purges_a_deleted_account_that_owns_a_collection(client, fake_apple):
+    # Signing in again purges the old account first (auth.py) with the same
+    # delete, so until api #177 it fails too: a 500 on every sign-in.
+    old = sign_in(client, fake_apple.token()).json()
+    add_collection(uuid.UUID(old["user_id"]))
+    assert delete_me(client, old["access_token"]).status_code == 200
+
+    new = sign_in(client, fake_apple.token())
+    assert new.status_code == 200 and new.json()["user_id"] != old["user_id"]

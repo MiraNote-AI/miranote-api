@@ -55,7 +55,15 @@ from sqlalchemy.pool import NullPool  # noqa: E402
 
 import db  # noqa: E402
 
-TABLES = ("users", "sessions", "subscriptions", "app_store_notifications", "ai_usage", "app_attest_keys", "taste_events")
+ACCOUNTS_TABLES = (
+    "users", "sessions", "subscriptions", "app_store_notifications", "ai_usage", "app_attest_keys", "taste_events",
+)
+# Collaboration v0 (api #173, migration 0006).
+SHARING_TABLES = (
+    "shared_profiles", "shared_collections", "shared_members", "shared_links", "shared_pages", "shared_assets",
+    "shared_changes", "shared_presence", "shared_reports", "shared_blocks", "shared_asset_deletions",
+)
+TABLES = ACCOUNTS_TABLES + SHARING_TABLES
 
 
 def alembic_config() -> Config:

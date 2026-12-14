@@ -4,7 +4,8 @@ all times timestamptz.
 
 The migrations in migrations/versions/ are the source of truth for the
 schema; these models mirror them for the code, and
-tests/test_migrations.py fails when the two drift apart.
+tests/test_migrations.py fails when the two drift apart. The sharing
+tables (shared_*) are in sharing_models.py, on the same Base.
 """
 
 from __future__ import annotations
