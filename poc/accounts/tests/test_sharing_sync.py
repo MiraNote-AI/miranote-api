@@ -40,7 +40,7 @@ from tests.test_sharing import (  # noqa: F401 -- client is a fixture
     set_name,
     token_for,
 )
-from tests.test_sharing_pages import item, make_doc, save
+from tests.test_sharing_pages import item, make_doc, save, up
 from tests.test_usage import new_user
 
 SERVER_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")
@@ -606,6 +606,95 @@ def test_route_14_keeps_the_seq_of_a_page_past_the_prune(client):
     assert client.get(path(collection_id, "pages", page_id), headers=auth(ann)).json()["seq"] == seq
     c = one(sync(client, ann), collection_id)
     assert c["resync"] and [(p["id"], p["seq"]) for p in c["pages"]] == [(str(page_id), seq)]
+
+
+# --- leave, remove and account deletion (api #177) reach the phones --------------------------
+
+
+def purge_account(user):
+    """DELETE /me's mark, then the hourly pass's purge (purge.run_once)."""
+    run_sql("UPDATE users SET deletion_requested_at = now() WHERE id = :u", u=user)
+
+    async def _run():
+        engine = db.create_engine(TEST_URL, poolclass=NullPool)
+        try:
+            return await purge.run_once(engine, dt.datetime.now(dt.timezone.utc))
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(_run())
+
+
+def test_a_leave_reaches_the_other_members_phones(client):
+    """Sam's pages and his element on a page made together leave with him
+    (sharing_purge.purge_user); Ann's next sync from her old cursor shows it."""
+    ann, sam = named(client, "Ann"), named(client, "Sam")
+    collection_id = create(client, ann)
+    join_as(client, sam, collection_id)
+    hers = new_page(client, ann, collection_id)
+    his = [new_page(client, sam, collection_id) for _ in range(2)]
+    together, mine, theirs = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    r = save(client, ann, collection_id, together, make_doc(ann, [item(element_id=mine)]), mode="together")
+    assert r.status_code == 201, r.text
+    doc = make_doc(sam, [item(element_id=mine), item(element_id=theirs)],
+                   authors={up(mine): str(ann), up(theirs): str(sam)})
+    r = save(client, sam, collection_id, together, doc, base=1, mode="together")
+    assert r.status_code == 200, r.text
+    phone = Phone(client, ann)
+    phone.pull()
+    cursor = phone.cursors()[str(collection_id)]
+
+    assert client.delete(path(collection_id, "members", sam), headers=auth(sam)).status_code == 204
+    c = one(sync(client, ann, {collection_id: cursor}), collection_id)
+    assert not c["resync"]
+    assert sorted(p["id"] for p in c["pages"] if p["deleted"]) == sorted(map(str, his))
+    changed = [p for p in c["pages"] if not p["deleted"]]
+    assert [(p["id"], p["version"]) for p in changed] == [(str(together), 3)]  # his element gone
+    assert [i["id"] for i in changed[0]["doc"]["memory"]["items"]] == [up(mine)]
+    assert c["members"] == [{"user_id": str(ann), "display_name": "Ann", "role": "owner"}]
+    phone.pull()
+    assert phone.state() == truth(ann)
+    assert set(phone.collections[str(collection_id)]["pages"]) == {str(hers), str(together)}
+    # Sam's other phone reads his own leave: no notice.
+    assert sync(client, sam, {collection_id: cursor})["removed"] == [{"id": str(collection_id), "why": "left"}]
+
+
+def test_an_owners_account_purge_reaches_the_phones(client):
+    """Ann deletes her account. Lisbon passes to Sam, the editor who joined
+    first, without her pages; Porto, with only a viewer left, is deleted."""
+    ann, sam, lee = named(client, "Ann"), named(client, "Sam"), named(client, "Lee")
+    lisbon = create(client, ann, "Lisbon")
+    join_as(client, sam, lisbon)
+    join_as(client, lee, lisbon, "viewer")
+    hers = [new_page(client, ann, lisbon) for _ in range(2)]
+    his = new_page(client, sam, lisbon)
+    porto = create(client, ann, "Porto")
+    join_as(client, lee, porto, "viewer")
+    new_page(client, ann, porto)
+    sams, lees = Phone(client, sam), Phone(client, lee)
+    sams.pull()
+    lees.pull()
+    old = {sam: sams.cursors(), lee: lees.cursors()}
+
+    counts = purge_account(ann)
+    assert (counts["users"], counts["users_failed"]) == (1, 0)
+
+    c = one(sync(client, sam, old[sam]), lisbon)
+    assert (c["owner_id"], c["role"], c["resync"]) == (str(sam), "owner", False)
+    assert sorted(p["id"] for p in c["pages"]) == sorted(map(str, hers))
+    assert all(p["deleted"] for p in c["pages"])
+    assert c["members"] == [
+        {"user_id": str(sam), "display_name": "Sam", "role": "owner"},
+        {"user_id": str(lee), "display_name": "Lee", "role": "viewer"},
+    ]
+    answer = sync(client, lee, old[lee])
+    assert answer["removed"] == [{"id": str(porto), "why": "deleted"}]
+    assert one(answer, lisbon)["owner_id"] == str(sam)
+    for phone in (sams, lees):
+        phone.pull()
+        assert phone.state() == truth(phone.user)
+    assert set(sams.collections[str(lisbon)]["pages"]) == {str(his)}
+    assert lees.notices == [(str(porto), "deleted")]
 
 
 # --- the property: any cursor reaches the same state --------------------------------------
