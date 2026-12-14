@@ -14,12 +14,14 @@ design (MiraNote-AI/.github#40), sections 2 (the author rules), 4.1-4.3,
     POST   /shared/collections/{id}/assets/urls {asset_ids} -> {"urls", "expires_at"}
 
 The rights, errors, collection lock, change feed and rate limiter are
-sharing.py's. A file belongs to one page: the page_id it was registered
-with, or the first page that saves it. A page save checks the doc (4.2),
-HEADs each referenced file still pending in R2, marks the page's files it
-no longer references, and writes the page and one change, in one
-transaction under the collection's lock. Deleting a page queues its files'
-R2 keys; the hourly pass deletes them in R2 (purge.py).
+sharing.py's; a save, presence and a file registration refuse a suspended
+user (sharing.writer, api #178). A file belongs to one page: the page_id
+it was registered with, or the first page that saves it. A page save
+checks the doc (4.2), HEADs each referenced file still pending in R2,
+marks the page's files it no longer references, and writes the page and
+one change, in one transaction under the collection's lock. Deleting a
+page queues its files' R2 keys; the hourly pass deletes them in R2
+(purge.py).
 
 Files go straight between the phone and R2 with presigned URLs
 (storage.py). Without the R2 settings, routes 17 and 18, and a save that
@@ -47,7 +49,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 import sharing
 import storage
 from auth import current_user
-from sharing import ADD_PAGE, DELETE_ANY_PAGE, EDIT_OWN_PAGES, EDIT_TOGETHER_PAGES, RIGHTS, VIEW, ShareError
+from sharing import ADD_PAGE, DELETE_ANY_PAGE, EDIT_OWN_PAGES, EDIT_TOGETHER_PAGES, RIGHTS, VIEW, ShareError, writer
 from sharing_models import SharedPresence
 
 log = logging.getLogger("accounts.sharing")
@@ -422,7 +424,7 @@ async def _claim_files(
 
 @router.put("/shared/collections/{collection_id}/pages/{page_id}")
 async def put_page(
-    collection_id: uuid.UUID, page_id: uuid.UUID, request: Request, user_id: uuid.UUID = Depends(current_user)
+    collection_id: uuid.UUID, page_id: uuid.UUID, request: Request, user_id: uuid.UUID = Depends(writer)
 ):
     """Creates the page (base_version 0, 201) or saves a new version (200),
     in one transaction (design 6.2):
@@ -623,7 +625,7 @@ async def put_presence(
     page_id: uuid.UUID,
     body: PresenceBody,
     request: Request,
-    user_id: uuid.UUID = Depends(current_user),
+    user_id: uuid.UUID = Depends(writer),
 ):
     """`editing: true` (anyone who may edit the page) holds the caller's
     row for 45 s; the phone repeats it every 20 s. `false` (any member)
@@ -652,7 +654,7 @@ async def put_presence(
 
 @router.post("/shared/collections/{collection_id}/assets")
 async def register_asset(
-    collection_id: uuid.UUID, body: AssetBody, request: Request, user_id: uuid.UUID = Depends(current_user)
+    collection_id: uuid.UUID, body: AssetBody, request: Request, user_id: uuid.UUID = Depends(writer)
 ):
     """Owner or editor. Registers a file and answers 201 with a 15 min
     presigned PUT (content type and length signed), or 200 {"ready": true}

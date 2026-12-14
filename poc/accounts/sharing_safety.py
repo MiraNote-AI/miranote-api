@@ -21,6 +21,9 @@ every collection the blocker owns, the blocked user is also removed, as
 the owner's remove does (route 7): role `removed`, a `member` change, and
 their content leaves with them (sharing_purge.purge_user). Unblocking
 does not bring them back; the owner can (route 6 or 7).
+
+These routes keep current_user, not sharing.writer: a suspended user can
+still report and block.
 """
 
 from __future__ import annotations

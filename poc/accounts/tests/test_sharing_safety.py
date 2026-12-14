@@ -648,6 +648,100 @@ def test_a_block_and_a_join_at_once_leave_them_out_either_way(clean_db, first):
         assert sam not in roles(collection_id)
 
 
+# --- suspension -----------------------------------------------------------------------------
+
+
+def scene(client, r2):
+    """Sam, an editor in Ann's collection with an own page and a page made
+    together, owns a collection of his own with Kim (editor) and Lee
+    (viewer) and a link; Ann has another collection with a link. Then Sam
+    is suspended."""
+    ann, sam, kim, lee = (add_named_user(client, n) for n in ("Ann", "Sam", "Kim", "Lee"))
+    shared = create(client, ann, "Ann's")
+    add_row(shared, sam, "editor")
+    own = uuid.uuid4()
+    photo = upload(client, r2, sam, shared, page_id=own)
+    assert save(client, sam, shared, own, make_doc(sam, [item("image", photo)])).status_code == 201
+    together = page_together(client, sam, shared)
+    mine = create(client, sam, "Sam's")
+    add_row(mine, kim, "editor")
+    add_row(mine, lee, "viewer")
+    mine_link = add_link_row(mine)
+    spare = create(client, sam, "Spare")
+    other = create(client, ann, "Other")
+    other_link = add_link_row(other)
+    suspend(sam)
+    return SimpleNamespace(ann=ann, sam=sam, kim=kim, lee=lee, shared=shared, own=own, together=together,
+                           photo=photo, mine=mine, mine_link=mine_link, spare=spare, other=other,
+                           other_link=other_link)
+
+
+WRITES = {
+    "profile": lambda s: ("PUT", "/shared/profile", {"display_name": "Samuel"}),
+    "create": lambda s: ("PUT", "/shared/collections/{}".format(uuid.uuid4()), {"title": "New"}),
+    "rename": lambda s: ("PUT", "/shared/collections/{}".format(s.mine), {"title": "Renamed"}),
+    "role change": lambda s: ("PATCH", path(s.mine, "members", s.lee), {"role": "editor"}),
+    "link": lambda s: ("POST", path(s.mine, "links"), {"role": "viewer"}),
+    "link reset": lambda s: ("POST", path(s.mine, "links"), {"role": "editor", "reset": True}),
+    "join": lambda s: ("POST", "/shared/links/{}/join".format(token_for(s.other_link)), None),
+    "page save": lambda s: ("PUT", path(s.shared, "pages", s.own),
+                            {"base_version": 1, "mode": "own", "doc": make_doc(s.sam, [item(), item()]),
+                             "snapshot_asset_id": None}),
+    "new page": lambda s: ("PUT", path(s.shared, "pages", uuid.uuid4()),
+                           {"base_version": 0, "mode": "own", "doc": make_doc(s.sam, [item()]),
+                            "snapshot_asset_id": None}),
+    "presence on": lambda s: ("PUT", path(s.shared, "pages", s.together, "presence"), {"editing": True}),
+    "presence off": lambda s: ("PUT", path(s.shared, "pages", s.together, "presence"), {"editing": False}),
+    "file": lambda s: ("POST", path(s.shared, "assets"),
+                       {"asset_id": str(uuid.uuid4()), "page_id": str(s.own), "kind": "photo",
+                        "content_type": "image/jpeg", "byte_size": 1000, "sha256": SHA}),
+}
+
+
+@pytest.mark.parametrize("write", sorted(WRITES))
+def test_a_suspended_user_gets_403_suspended_on_every_write_and_join(client, r2, write):
+    s = scene(client, r2)
+    before = everything()
+    method, url, body = WRITES[write](s)
+    r = client.request(method, url, headers=auth(s.sam), json=body)
+    assert r.status_code == 403 and r.json() == SUSPENDED, r.text
+    assert everything() == before
+    # The suspension was the only reason: lifted, the same request goes through.
+    run_sql("UPDATE shared_profiles SET suspended_at = NULL WHERE user_id = :u", u=s.sam)
+    again = client.request(method, url, headers=auth(s.sam), json=body)
+    assert again.status_code in (200, 201, 204), again.text
+
+
+def test_a_suspended_user_can_still_read_sync_report_block_and_leave(client, r2):
+    s = scene(client, r2)
+    sam = auth(s.sam)
+    assert client.get("/shared/profile", headers=sam).json() == {"display_name": "Sam"}
+    synced = client.post("/shared/sync", headers=sam, json={"cursors": {}})
+    assert synced.status_code == 200
+    assert {c["id"] for c in synced.json()["collections"]} == {str(s.shared), str(s.mine), str(s.spare)}
+    assert client.get(path(s.shared, "pages", s.own), headers=sam).status_code == 200
+    urls = client.post(path(s.shared, "assets", "urls"), headers=sam, json={"asset_ids": [str(s.photo)]})
+    assert urls.status_code == 200 and str(s.photo) in urls.json()["urls"]
+    assert preview(client, token_for(s.other_link), s.sam).status_code == 200
+    assert report(client, s.sam, s.shared, "harassment", user_id=s.ann).status_code == 202
+    assert client.put("/shared/blocks/{}".format(s.ann), headers=sam).status_code == 204
+    assert client.get("/shared/blocks", headers=sam).json()["blocks"][0]["user_id"] == str(s.ann)
+    assert client.delete("/shared/blocks/{}".format(s.ann), headers=sam).status_code == 204
+    # What only takes something away: revoke, remove, transfer, delete.
+    assert client.delete(path(s.mine, "links", s.mine_link), headers=sam).status_code == 204
+    assert client.delete(path(s.mine, "members", s.lee), headers=sam).status_code == 204
+    assert client.post(path(s.mine, "owner"), headers=sam, json={"user_id": str(s.kim)}).status_code == 200
+    assert client.delete(path(s.mine, "members", s.sam), headers=sam).status_code == 204  # leave
+    assert client.delete(path(s.shared, "pages", s.own), headers=sam).status_code == 204
+    assert client.delete(path(s.shared, "members", s.sam), headers=sam).status_code == 204  # leave
+    assert client.delete("/shared/collections/{}".format(s.spare), headers=sam).status_code == 204
+    assert roles(s.mine) == {s.kim: "owner", s.lee: "removed"}
+    assert s.sam not in roles(s.shared)
+    # Still suspended, and others are not.
+    assert client.put("/shared/profile", headers=sam, json={"display_name": "Sam"}).json() == SUSPENDED
+    assert client.put("/shared/profile", headers=auth(s.ann), json={"display_name": "Annie"}).status_code == 200
+
+
 # --- retention (design 9.4) -------------------------------------------------------------------
 
 

@@ -23,7 +23,8 @@ Every route but the preview depends on current_user. Errors are
 {"reason", "detail"} (design 6.2): 404 not_found for an id the caller
 cannot see, 403 not_member for a collection the caller is not (or no
 longer) in, 403 forbidden_role when their role does not allow the action
-(RIGHTS below, design 3).
+(RIGHTS below, design 3). A suspended user (api #178) gets 403 suspended
+on every route that adds or changes content, names or membership (writer).
 
 Every write to a collection first locks its row (FOR NO KEY UPDATE), then
 checks the caller's role, then writes; each change it makes takes the next
@@ -315,6 +316,24 @@ async def count_call(request: Request, user_id: uuid.UUID = Depends(current_user
     _limit(request.app.state.share_limits.calls, str(user_id))
 
 
+async def writer(request: Request, user_id: uuid.UUID = Depends(current_user)) -> uuid.UUID:
+    """current_user for the routes that add or change shared content, names
+    or membership: profile, create and rename, role change, links, join,
+    page save, presence and file registration. A user moderation suspended
+    (shared_profiles.suspended_at, `sharing_admin suspend-user`, api #178)
+    gets 403 suspended there. Reads, sync, reports, blocks and the routes
+    that only take something away (leave, remove, transfer, revoke, page
+    and collection delete) keep current_user, so a suspended user can still
+    protect themselves and leave."""
+    async with request.app.state.engine.connect() as conn:
+        suspended = (
+            await conn.execute(select(profiles.c.suspended_at).where(profiles.c.user_id == user_id))
+        ).scalar_one_or_none()
+    if suspended is not None:
+        raise ShareError(403, "suspended", "Your sharing is suspended.")
+    return user_id
+
+
 # cloudflared runs on the same Mac as the service and connects from here.
 LOOPBACK = frozenset({"127.0.0.1", "::1"})
 
@@ -569,7 +588,7 @@ async def get_profile(request: Request, user_id: uuid.UUID = Depends(current_use
 
 
 @router.put("/shared/profile")
-async def put_profile(body: ProfileBody, request: Request, user_id: uuid.UUID = Depends(current_user)):
+async def put_profile(body: ProfileBody, request: Request, user_id: uuid.UUID = Depends(writer)):
     """A new name writes one `member` change in each collection where the
     caller is owner, editor or viewer, so the other members' next sync
     brings it (api #176). Those collections are locked first, in id order,
@@ -637,7 +656,7 @@ async def _create(conn: AsyncConnection, collection_id: uuid.UUID, user_id: uuid
 
 @router.put("/shared/collections/{collection_id}")
 async def put_collection(
-    collection_id: uuid.UUID, body: CollectionBody, request: Request, user_id: uuid.UUID = Depends(current_user)
+    collection_id: uuid.UUID, body: CollectionBody, request: Request, user_id: uuid.UUID = Depends(writer)
 ):
     """Creates (201, the caller is owner) or renames (200, owner only)."""
     title = _clean(body.title, TITLE_MAX)
@@ -704,7 +723,7 @@ async def patch_member(
     member_id: uuid.UUID,
     body: RoleBody,
     request: Request,
-    user_id: uuid.UUID = Depends(current_user),
+    user_id: uuid.UUID = Depends(writer),
 ):
     """Owner only: editor <-> viewer, or a removed member back in with a
     role (they count against the member limit again)."""
@@ -818,7 +837,7 @@ async def transfer_owner(
 
 @router.post("/shared/collections/{collection_id}/links")
 async def post_link(
-    collection_id: uuid.UUID, body: LinkBody, request: Request, user_id: uuid.UUID = Depends(current_user)
+    collection_id: uuid.UUID, body: LinkBody, request: Request, user_id: uuid.UUID = Depends(writer)
 ):
     """The live link of that role, made when there is none (14 days).
     Owner and editors (Q5). `reset` (owner only) revokes the live link and
@@ -971,9 +990,10 @@ async def join(
     token: str,
     request: Request,
     body: Optional[JoinBody] = None,
-    user_id: uuid.UUID = Depends(current_user),
+    user_id: uuid.UUID = Depends(writer),
 ):
-    """Joins with the link's role. A member already in gets their own role
+    """Joins with the link's role. A suspended user gets 403 suspended
+    before anything else (writer). A member already in gets their own role
     back, whatever the link. Otherwise, in this order: 410 for a link that
     no longer works, 403 cannot_join when the owner removed or blocked the
     caller, 409 collection_full, 409 collection_limit, then 409
