@@ -742,6 +742,228 @@ def test_a_suspended_user_can_still_read_sync_report_block_and_leave(client, r2)
     assert client.put("/shared/profile", headers=auth(s.ann), json={"display_name": "Annie"}).status_code == 200
 
 
+# --- the admin CLI (python -m sharing_admin) ---------------------------------------------------
+
+
+def admin(*argv, store=None):
+    import sharing_admin
+
+    out = io.StringIO()
+    code = with_engine(lambda engine: sharing_admin.run([str(a) for a in argv], engine, store, out))
+    return code, out.getvalue()
+
+
+def reported_page(client, r2):
+    """Ann's collection; Sam (editor) made a page with a text, a photo and
+    a snapshot; Kim reported it with a note."""
+    ann, sam, kim = (add_named_user(client, n) for n in ("Ann", "Sam", "Kim"))
+    collection_id = create(client, ann, "Lisbon")
+    add_row(collection_id, sam, "editor")
+    add_row(collection_id, kim, "viewer")
+    page_id = uuid.uuid4()
+    photo = upload(client, r2, sam, collection_id, page_id=page_id)
+    snapshot = upload(client, r2, sam, collection_id, kind="snapshot", page_id=page_id)
+    doc = make_doc(sam, [item(), item("image", photo)], title="Tram \u202e28")
+    doc["memory"]["items"][0]["content"]["text"]["text"] = 'He said "go"\x1b[31m'
+    r = save(client, sam, collection_id, page_id, doc, snapshot=snapshot)
+    assert r.status_code == 201, r.text
+    note = "Look at the\nsecond photo"
+    r = report(client, kim, collection_id, "violence", page_id=page_id, user_id=sam, note=note)
+    assert r.status_code == 202, r.text
+    return SimpleNamespace(ann=ann, sam=sam, kim=kim, collection_id=collection_id, page_id=page_id, photo=photo,
+                           snapshot=snapshot, report_id=uuid.UUID(r.json()["report_id"]), doc=doc)
+
+
+def test_show_report_prints_the_facts_and_15_minute_urls_of_the_page_files(client, r2):
+    s = reported_page(client, r2)
+    sent = len(r2.requests)
+    code, out = admin("show-report", s.report_id, store=r2.store)
+    assert code == 0, out
+    lines = out.splitlines()
+    head = [line for line in lines if not line.startswith("    https://")]
+    assert head[:7] == [
+        "report {}".format(s.report_id),
+        "  status: open (handled -)",
+        "  reason: violence",
+        head[3],  # made: <time>
+        "  posted to the moderation channel: not yet",
+        "  reporter: {}".format(s.kim),
+        '  note: "Look at the\\u000asecond photo"',  # one line: control characters escaped
+    ]
+    assert head[3].startswith("  made: 20")
+    assert head[7:11] == [
+        'collection {}: "Lisbon", owner {}'.format(s.collection_id, s.ann),
+        'reported user {}: name "Sam", role editor, not suspended'.format(s.sam),
+        "  their pages in this collection: 1",
+        '    page {}: "Tram \\u202e28"'.format(s.page_id),
+    ]
+    assert head[11].startswith('page {}: "Tram \\u202e28", own, author {}, version 1, updated 20'.format(s.page_id, s.sam))
+    assert head[12:14] == [
+        '  element 1: "text" by {} "He said \\"go\\"\\u001b[31m"'.format(s.sam),
+        '  element 2: "image" by {} file "{}.jpg"'.format(s.sam, str(s.photo).upper()),
+    ]
+    assert head[14].startswith("files of the page: 2 (GET URLs valid 15 minutes, until 20")
+    assert head[15:] == [
+        "  file {}: photo image/jpeg 1000 bytes, ready, by {}".format(s.photo, s.sam),
+        "  file {}: snapshot image/jpeg 1000 bytes, ready, by {}".format(s.snapshot, s.sam),
+    ]
+    urls = [line.strip() for line in lines if line.startswith("    https://")]
+    assert len(urls) == 2
+    for asset_id, url in zip((s.photo, s.snapshot), urls):
+        assert url.startswith("{}/{}/{}?".format(fake_r2.ENDPOINT, fake_r2.BUCKET, fake_r2.key(s.collection_id, asset_id)))
+        assert "X-Amz-Expires=900&" in url
+        assert fake_r2.check_signature(url, "GET", {})
+    assert "\x1b" not in out and "\u202e" not in out
+    assert fake_r2.SECRET_ACCESS_KEY not in out and TEST_URL not in out
+    assert len(r2.requests) == sent  # nothing downloaded, nothing sent to R2
+    assert report_rows()[0][7] == "open"  # nothing changed
+
+
+def test_show_report_without_storage_or_with_the_page_gone(client, r2, capsys):
+    s = reported_page(client, r2)
+    code, out = admin("show-report", s.report_id)
+    assert code == 0
+    assert "files of the page: 2 (no URLs: R2 is not configured)" in out and "https://" not in out
+    run_sql("DELETE FROM shared_pages WHERE id = :p", p=s.page_id)
+    code, out = admin("show-report", s.report_id)
+    assert code == 0 and out.splitlines()[-1] == "page {}: gone".format(s.page_id)
+    run_sql("DELETE FROM shared_collections WHERE id = :c", c=s.collection_id)
+    code, out = admin("show-report", s.report_id)
+    assert "collection {}: gone".format(s.collection_id) in out
+    unknown = uuid.uuid4()
+    assert admin("show-report", unknown) == (1, "")
+    assert capsys.readouterr().err == "no report {}\n".format(unknown)
+
+
+def test_remove_page_deletes_it_as_route_15_does(client, r2, capsys):
+    s = reported_page(client, r2)
+    run_sql("UPDATE shared_collections SET cover_page_id = :p WHERE id = :c", p=s.page_id, c=s.collection_id)
+    seq = len(feed(s.collection_id))
+    code, out = admin("remove-page", s.page_id)
+    assert code == 0
+    assert out == "page {} removed from collection {}: 2 file(s) queued for deletion, change {}\n".format(
+        s.page_id, s.collection_id, seq + 2)
+    assert page_row(s.page_id) is None
+    assert queued() == {fake_r2.key(s.collection_id, s.photo), fake_r2.key(s.collection_id, s.snapshot)}
+    assert [(k, r) for _, k, r in feed(s.collection_id)[seq:]] == [("page", s.page_id), ("collection", s.collection_id)]
+    assert run_sql("SELECT cover_page_id FROM shared_collections WHERE id = :c", c=s.collection_id) == [(None,)]
+    assert admin("remove-page", s.page_id) == (1, "")
+    assert capsys.readouterr().err == "no page {}\n".format(s.page_id)
+
+
+def test_remove_user_content_from_one_collection_or_every_one(client, r2, capsys):
+    s = reported_page(client, r2)
+    other = create(client, s.ann, "Porto")
+    add_row(other, s.sam, "editor")
+    elsewhere = own_page(client, s.sam, other)
+
+    code, out = admin("remove-user-content", s.sam, "--collection", s.collection_id)
+    assert code == 0
+    assert out.splitlines() == [
+        "user {}: content removed from collection {}".format(s.sam, s.collection_id),
+        "  shared_pages_deleted: 1", "  shared_pages_changed: 0", "  shared_pages_passed: 0",
+        "  shared_collections_passed: 0", "  shared_collections_deleted: 0", "  shared_links_revoked: 0",
+        "  shared_files_queued: 2", "  memberships unchanged",
+    ]
+    assert page_row(s.page_id) is None and page_row(elsewhere) is not None
+    assert roles(s.collection_id)[s.sam] == "editor"
+
+    code, out = admin("remove-user-content", s.sam)
+    assert code == 0
+    assert out.splitlines()[:2] == ["user {}: content removed from every collection".format(s.sam),
+                                    "  shared_pages_deleted: 1"]
+    assert page_row(elsewhere) is None and roles(other)[s.sam] == "editor"
+
+    unknown = uuid.uuid4()
+    assert admin("remove-user-content", unknown) == (1, "")
+    assert admin("remove-user-content", s.sam, "--collection", unknown) == (1, "")
+    assert capsys.readouterr().err == "no account {u}\nno collection {u}\n".format(u=unknown)
+
+
+def test_suspend_and_unsuspend_a_user_with_and_without_a_name(client, capsys):
+    collection_id, users, link_id = party(client)
+    named, unnamed = users["editor"], new_user()  # unnamed: owns a collection, never chose a name
+    theirs = create(client, unnamed, "No name")
+
+    code, out = admin("suspend-user", named)
+    assert code == 0 and out.startswith("user {} suspended at 20".format(named))
+    assert out.endswith(": sharing writes and joins now answer 403 suspended\n")
+    assert run_sql("SELECT display_name, suspended_at IS NOT NULL FROM shared_profiles WHERE user_id = :u",
+                   u=named) == [("Editor", True)]
+    code, again = admin("suspend-user", named)
+    assert code == 0 and again.startswith("user {} was already suspended since 20".format(named))
+    assert again.endswith("; unchanged\n")
+
+    assert admin("suspend-user", unnamed)[0] == 0
+    assert run_sql("SELECT display_name, suspended_at IS NOT NULL FROM shared_profiles WHERE user_id = :u",
+                   u=unnamed) == [(None, True)]
+    r = client.put("/shared/collections/{}".format(theirs), headers=auth(unnamed), json={"title": "Renamed"})
+    assert r.status_code == 403 and r.json() == SUSPENDED
+    assert client.get("/shared/profile", headers=auth(unnamed)).json() == {"display_name": None}
+    assert reason(get_link_as(client, named, collection_id)) == "suspended"
+
+    code, out = admin("unsuspend-user", named)
+    assert code == 0 and out.startswith("user {} no longer suspended (was since 20".format(named))
+    assert run_sql("SELECT display_name, suspended_at FROM shared_profiles WHERE user_id = :u", u=named) == [
+        ("Editor", None)]
+    assert get_link_as(client, named, collection_id).status_code == 200
+    assert admin("unsuspend-user", unnamed)[0] == 0
+    assert run_sql("SELECT count(*) FROM shared_profiles WHERE user_id = :u", u=unnamed) == [(0,)]
+    r = client.put("/shared/collections/{}".format(theirs), headers=auth(unnamed), json={"title": "Renamed"})
+    assert r.status_code == 200
+    assert admin("unsuspend-user", unnamed) == (0, "user {} was not suspended; unchanged\n".format(unnamed))
+
+    unknown = uuid.uuid4()
+    assert admin("suspend-user", unknown) == (1, "")
+    assert capsys.readouterr().err == "no account {}\n".format(unknown)
+    assert run_sql("SELECT count(*) FROM shared_profiles WHERE user_id = :u", u=unknown) == [(0,)]
+
+
+def get_link_as(client, user, collection_id):
+    return client.post(path(collection_id, "links"), headers=auth(user), json={"role": "viewer"})
+
+
+def test_close_report_marks_it_actioned_or_dismissed(client, capsys):
+    collection_id, users, _ = party(client)
+    first = uuid.UUID(report(client, users["editor"], collection_id).json()["report_id"])
+    second = uuid.UUID(report(client, users["viewer"], collection_id).json()["report_id"])
+    code, out = admin("close-report", first, "actioned")
+    assert code == 0 and out.startswith("report {}: open -> actioned at 20".format(first))
+    code, out = admin("close-report", second, "dismissed")
+    assert code == 0 and out.startswith("report {}: open -> dismissed at 20".format(second))
+    assert run_sql("SELECT id, status, handled_at IS NOT NULL FROM shared_reports ORDER BY created_at") == [
+        (first, "actioned", True), (second, "dismissed", True)]
+    unknown = uuid.uuid4()
+    assert admin("close-report", unknown, "actioned") == (1, "")
+    assert capsys.readouterr().err == "no report {}\n".format(unknown)
+    with pytest.raises(SystemExit) as usage:
+        admin("close-report", first, "closed")
+    assert usage.value.code == 2
+    with pytest.raises(SystemExit):
+        admin("close-report", "not-a-uuid", "actioned")
+    assert run_sql("SELECT status FROM shared_reports WHERE id = :r", r=first) == [("actioned",)]
+
+
+def test_python_m_sharing_admin_runs_as_a_process_and_prints_no_secret(client):
+    collection_id, users, _ = party(client)
+    report_id = report(client, users["editor"], collection_id, note="see it").json()["report_id"]
+    env = {"PATH": "/usr/bin:/bin", "HOME": os.environ.get("HOME", "/tmp"), "DATABASE_URL": TEST_URL}
+    run = subprocess.run(
+        [sys.executable, "-m", "sharing_admin", "close-report", report_id, "dismissed"],
+        cwd=str(POC_DIR), env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert run.returncode == 0, run.stderr
+    assert run.stdout.startswith("report {}: open -> dismissed at 20".format(report_id))
+    assert TEST_URL not in run.stdout + run.stderr
+    bad = subprocess.run(
+        [sys.executable, "-m", "sharing_admin", "show-report", str(uuid.uuid4())],
+        cwd=str(POC_DIR), env=dict(env, DATABASE_URL="postgresql://nobody:s3cret-pw@127.0.0.1:1/none"),
+        capture_output=True, text=True, timeout=60,
+    )
+    assert bad.returncode == 3
+    assert bad.stderr.strip().endswith("(nothing was changed)") and "s3cret" not in bad.stdout + bad.stderr
+
+
 # --- retention (design 9.4) -------------------------------------------------------------------
 
 

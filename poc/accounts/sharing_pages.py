@@ -37,7 +37,7 @@ import logging
 import math
 import re
 import uuid
-from typing import Any, Dict, List, Literal, NamedTuple, Optional, Set
+from typing import Any, Dict, List, Literal, NamedTuple, Optional, Set, Tuple
 
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
@@ -584,36 +584,46 @@ async def delete_page(
         mine = page.author_id == user_id and EDIT_OWN_PAGES in RIGHTS[role]
         if not (mine or DELETE_ANY_PAGE in RIGHTS[role]):
             raise ShareError(403, "forbidden_role", "Your role in this collection does not allow this.")
-        queued = (
-            await conn.execute(
-                text(
-                    "INSERT INTO shared_asset_deletions (r2_key) "
-                    "SELECT 'c/' || collection_id::text || '/' || id::text FROM shared_assets "
-                    "WHERE collection_id = :c AND page_id = :p ON CONFLICT (r2_key) DO NOTHING"
-                ),
-                {"c": collection_id, "p": page_id},
-            )
-        ).rowcount
-        await conn.execute(delete(assets).where(assets.c.collection_id == collection_id, assets.c.page_id == page_id))
-        await conn.execute(delete(pages).where(pages.c.id == page_id))
-        refs = [("page", page_id)]
-        cover = (
-            await conn.execute(
-                update(collections)
-                .where(collections.c.id == collection_id, collections.c.cover_page_id == page_id)
-                .values(cover_page_id=None, updated_at=func.now())
-                .returning(collections.c.id)
-            )
-        ).scalar_one_or_none()
-        if cover is not None:
-            refs.append(("collection", collection_id))
-        await sharing._log_changes(conn, collection_id, *refs)
+        queued, _ = await remove_page(conn, collection_id, page_id)
     log.info(
         "shared page deleted",
         extra={"collection_id": str(collection_id), "page_id": str(page_id), "user_id": str(user_id),
                "files_queued": queued},
     )
     return Response(status_code=204)
+
+
+async def remove_page(conn: AsyncConnection, collection_id: uuid.UUID, page_id: uuid.UUID) -> Tuple[int, int]:
+    """Route 15's delete, under the collection lock the caller holds (also
+    `sharing_admin remove-page`, api #178): queues the R2 key of every file
+    of the page (its page_id) and deletes their rows, deletes the page,
+    clears the cover if it was this page, and logs the changes. Returns
+    the keys newly queued and the collection's last change number."""
+    queued = (
+        await conn.execute(
+            text(
+                "INSERT INTO shared_asset_deletions (r2_key) "
+                "SELECT 'c/' || collection_id::text || '/' || id::text FROM shared_assets "
+                "WHERE collection_id = :c AND page_id = :p ON CONFLICT (r2_key) DO NOTHING"
+            ),
+            {"c": collection_id, "p": page_id},
+        )
+    ).rowcount
+    await conn.execute(delete(assets).where(assets.c.collection_id == collection_id, assets.c.page_id == page_id))
+    await conn.execute(delete(pages).where(pages.c.id == page_id))
+    refs = [("page", page_id)]
+    cover = (
+        await conn.execute(
+            update(collections)
+            .where(collections.c.id == collection_id, collections.c.cover_page_id == page_id)
+            .values(cover_page_id=None, updated_at=func.now())
+            .returning(collections.c.id)
+        )
+    ).scalar_one_or_none()
+    if cover is not None:
+        refs.append(("collection", collection_id))
+    seq = await sharing._log_changes(conn, collection_id, *refs)
+    return queued, seq
 
 
 # --- 16: presence ------------------------------------------------------------------------
