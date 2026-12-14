@@ -22,7 +22,9 @@ collection, is removed or deletes their account (`sharing_purge.py`, run
 by leave and remove and by the purge). api #178: reports, blocks and
 suspension (`sharing_safety.py`), the moderation webhook
 (`sharing_webhook.py`) and the moderation commands
-(`python -m sharing_admin`).
+(`python -m sharing_admin`). api #179: the share link's web page,
+robots.txt and the universal-link file on `share.miranote.app`
+(`share_site.py`, Share page below).
 
 Stack: FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 17.
 Only standard Postgres, written for a transaction-mode pooler (no statement
@@ -93,6 +95,10 @@ private moderation channel (decision Q15): each report is posted there
 webhook not configured` and reports are only stored. It must be an https
 URL, or the service does not start. The URL holds the webhook's token, so
 it is never logged; keep it out of commits like the other secrets.
+
+The share page's settings (api #179) are optional: `SHARE_HOST`,
+`SHARE_INSTALL_URL`, `SHARE_SAFETY_EMAIL` and `SHARE_APP_IDS` (Share page
+below).
 
 ## Sign-in API
 
@@ -875,6 +881,83 @@ printed; the presigned URLs are the only credentials, and they expire
 after 15 minutes. Reports are kept a year from when they were made, open
 or closed (Data retention above).
 
+## Share page
+
+The web page behind a share link, the universal-link file and robots.txt
+(api #179, WEB-1): `share_site.py` and its templates in `static/share/`,
+design section 8, Q6 and Q8. Routes 21-23 of design 6.2:
+
+| # | route | answer |
+|---|---|---|
+| 21 | `GET /s/{token}` | HTML: what was shared, read-only; 404 / 410 the one generic page; 429 |
+| 22 | `GET /.well-known/apple-app-site-association` | `{"applinks": {"details": [{"appIDs": ["W7U365VR4U.ai.miranote.app"], "components": [{"/": "/s/*", "comment": "share links"}]}]}}`, `application/json`, no redirect |
+| 23 | `GET /robots.txt` | `User-agent: *` / `Disallow: /` |
+
+- **Host.** They answer only when the Host header names `SHARE_HOST`
+  (`share.miranote.app` by default; any port, any case). On any other host
+  they answer 404 `{"detail": "Not Found"}`, as an unknown route does, and
+  count nothing. Every API route answers on every host as before, the
+  share host included (Deploy below keeps the tunnel's share host to these
+  three paths).
+- **What the page shows** (design 8.1, Q6): the collection's title, "Ann
+  invited you to add pages" (editor link) or "to view" (viewer link), the
+  page and member counts, the cover, and the 6 newest pages (by when they
+  were added), each as its snapshot with its title, date and "Added by
+  Ann". Then "See all N pages in MiraNote", **Get MiraNote**
+  (`SHARE_INSTALL_URL`), **Open in MiraNote** (`miranote://s/<token>`) and
+  **Report this page** (`mailto:` `SHARE_SAFETY_EMAIL`, with the link id in
+  the body so a report can be traced; wrapped in `<!--email_off-->` so
+  Cloudflare's email obfuscation leaves it alone).
+- **What it does not show** (design 8.2): no member name but the owner's.
+  A page the owner added says "Added by Ann"; anyone else's says "Added by
+  a member", and a page made together says "Made together". No page text
+  but titles, no user ids, no audio: a page's voice clips are an icon and
+  a count ("1 voice clip -- listen in MiraNote"). A page whose snapshot is
+  missing or not uploaded yet, or any page without storage, is a
+  placeholder card. Without an owner name: "You're invited to add pages".
+- **Images** are 1 h presigned GET URLs of the snapshots, signed locally
+  (no call to R2); the cover is route 11's (`cover_page_id`, else the
+  newest page with a snapshot). `og:title` is the title and `og:image` the
+  cover, for rich previews in Messages. An unfurler that keeps the URL
+  rather than the image loses the image after the hour.
+- **Language:** English, or Simplified Chinese when `Accept-Language`
+  ranks a `zh` tag (`zh`, `zh-CN`, `zh-TW`, ...) above every `en` tag; other
+  languages do not count. The words are in `static/share/copy.html`.
+- **One generic page** for a link that does not work: an unknown or
+  altered token is 404, an expired, revoked or deleted link 410, with the
+  same words ("This link no longer works") and nothing about the
+  collection. The page reads the link and the collection on every
+  request, so a reset is a 410 on the next one.
+- **Headers on every HTML answer:** `X-Robots-Tag: noindex, nofollow,
+  noarchive` (and the robots meta tag), `Cache-Control: no-store`,
+  `Referrer-Policy: no-referrer` (R2 never sees the page URL),
+  `Strict-Transport-Security: max-age=31536000`, and
+  `Content-Security-Policy: default-src 'none'; img-src <the R2
+  endpoint's origin>; style-src '<the stylesheet's sha256>'; base-uri
+  'none'; form-action 'none'; frame-ancestors 'none'` (`img-src 'none'`
+  without storage). Also `X-Content-Type-Options`, `X-Frame-Options`,
+  `Permissions-Policy` and `Cross-Origin-Opener-Policy` as on the website,
+  `Content-Language` and `Vary: Accept-Language`. No script, no external
+  stylesheet or font; the CSS is inline (allowed by its hash) and the page
+  is about 9 KB.
+- **Limit and log.** Every page lookup counts against route 11's 60 a
+  minute per IP (`sharing.client_ip`), together with the JSON previews;
+  over it, a 429 page with `Retry-After`. The request log writes the path
+  as `/s/{token}`.
+- **Settings**, all optional (`.env.example`); a value that cannot be
+  right stops the start, without quoting it:
+  - `SHARE_HOST`, default `share.miranote.app`: a host name, no scheme or
+    port.
+  - `SHARE_INSTALL_URL`, default `https://miranote.app/`: where Get
+    MiraNote leads, an `https://` URL. TestFlight's public link or the
+    beta form in January, the App Store later.
+  - `SHARE_SAFETY_EMAIL`, default `safety@miranote.app` (Q15).
+  - `SHARE_APP_IDS`: the universal-link file's app ids, comma-separated
+    `TEAMID.bundle.id`. Default: `APPLE_TEAM_ID`.`APPLE_BUNDLE_ID`, that is
+    `W7U365VR4U.ai.miranote.app`. Before the app moves to another team,
+    list both ids (design 8.5): Apple's CDN can take days to pick the file
+    up.
+
 ## Keys
 
 The kid is the RFC 7638 thumbprint of the public key, so there is nothing
@@ -973,6 +1056,41 @@ to the repo checkout):
    `[ai_auth] beta metering on` at start. To turn it off again, remove the
    line (or set it to 0) and restart them; nothing in the database needs
    undoing.
+7. **The share host** (api #179; INFRA-1 and INFRA-2). Set
+   `SHARE_INSTALL_URL` in `.env` (Share page above; the other `SHARE_*`
+   settings keep their defaults) and restart. In the tunnel's config, add
+   before the final 404 rule:
+
+   ```yaml
+     - hostname: share.miranote.app
+       path: ^/(s/[A-Za-z0-9_-]+|robots\.txt|\.well-known/apple-app-site-association)$
+       service: http://127.0.0.1:8007
+     - hostname: share.miranote.app
+       service: http_status:404
+   ```
+
+   The service answers every route on every host, so the first rule keeps
+   the share host to the page, robots.txt and the universal-link file, and
+   the second turns everything else away. The service needs the Host
+   header as the visitor sent it (cloudflared's default; do not set
+   `httpHostHeader`). Then
+   `cloudflared tunnel route dns <tunnel name> share.miranote.app`, restart
+   the tunnel, and check:
+   - `curl -s -o /dev/null -D - https://share.miranote.app/.well-known/apple-app-site-association`
+     (a GET; the routes answer no HEAD): `200`, `content-type:
+     application/json`, no `location`;
+   - `curl -s https://share.miranote.app/robots.txt`: `Disallow: /`;
+   - a share link from the app opens the page, in Safari on a phone
+     without the app;
+   - after a while, Apple's CDN has the file:
+     `curl -s https://app-site-association.cdn-apple.com/a/v1/share.miranote.app`.
+     It can take days; development builds can skip it with
+     `applinks:share.miranote.app?mode=developer` (INFRA-2).
+
+   In Cloudflare: no redirect on the universal-link file (Apple does not
+   follow one), and no cache rule for `/s/*` (the HTML says `no-store`).
+   Design 6.5 suggests a rate-limiting rule of 60 requests a minute per IP
+   on `/s/*` too.
 
 ## Tests
 
