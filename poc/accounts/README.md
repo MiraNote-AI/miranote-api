@@ -633,9 +633,15 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   retention: files unreferenced for 7 days and registrations pending for
   24 hours have their keys queued and their rows deleted. Then the queue
   goes to R2 by `DeleteObjects`, 1,000 keys at a time, each key once per
-  pass; a key leaves the queue only when R2 confirms it. When R2 fails or
-  is not configured, the queue waits for the next pass and nothing else
-  fails. A batch's queue rows stay locked until R2 answers, so a new
+  pass; a key leaves the queue only when R2 confirms it. When R2 refuses
+  `DeleteObjects` itself with a client error that is not about the
+  credentials (such as `NotImplemented`, `InvalidRequest` or `BadDigest`,
+  or any 400 or 501: R2 may refuse the CRC32 body checksum botocore 1.42
+  sends), that batch goes one `DeleteObject` per key instead, which has no
+  body; a key leaves the queue once its delete answers 204 or 404, and one
+  log line gives the error code. When R2 fails otherwise (credentials,
+  throttling, 5xx, the network) or is not configured, the queue waits for
+  the next pass and nothing else fails. A batch's queue rows stay locked until R2 answers, so a new
   registration of one of those files (which takes its key out of the
   queue) waits, and its upload is not deleted. An object PUT after its
   collection or page was deleted has no row: the bucket's lifecycle rule

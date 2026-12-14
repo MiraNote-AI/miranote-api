@@ -46,7 +46,8 @@ class FakeR2:
         self.objects: Dict[str, int] = {}  # key -> size
         self.requests: List[Tuple[str, str]] = []  # (method, path and query)
         self.down = False  # every request answers 503
-        self.refuse: Set[str] = set()  # keys DeleteObjects reports as errors
+        self.refuse: Set[str] = set()  # keys DeleteObjects reports as errors, and DeleteObject refuses (500)
+        self.batch_error: Optional[Tuple[int, str]] = None  # (status, code): DeleteObjects itself is refused
         self._lock = threading.Lock()
 
     def install(self, client) -> None:
@@ -79,7 +80,16 @@ class FakeR2:
                 return _answer(request.url, 404)
             return AWSResponse(request.url, 200, {"Content-Length": str(size), "ETag": '"etag"'}, _Body(b""))
         if request.method == "POST" and parts.query == "delete":
+            if self.batch_error is not None:
+                status, code = self.batch_error
+                body = "<Error><Code>{}</Code><Message>refused</Message></Error>".format(code).encode()
+                return _answer(request.url, status, body)
             return self._delete(request)
+        if request.method == "DELETE" and name:
+            if name in self.refuse:
+                return _answer(request.url, 500, b"<Error><Code>InternalError</Code><Message>x</Message></Error>")
+            self.objects.pop(name, None)  # 204 with no object too, as in S3
+            return _answer(request.url, 204)
         return _answer(request.url, 501, b"<Error><Code>NotImplemented</Code></Error>")
 
     def _delete(self, request) -> AWSResponse:

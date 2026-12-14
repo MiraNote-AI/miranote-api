@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import datetime as dt
 import json
+import logging
 import uuid
 from urllib.parse import parse_qs, urlsplit
 
@@ -1050,6 +1051,71 @@ def test_the_pass_sends_1000_keys_per_delete_and_tries_each_key_once(client, r2)
     counts = sweep(r2.store)
     assert counts["r2_deleted"] == 2498 and counts["r2_refused"] == 2
     assert len(r2.calls("POST")) == 3 and queued() == {"c/x/00001", "c/x/02500"}
+
+
+QUEUED = {"c/x/1", "c/x/2", "c/x/3"}
+
+
+def queue_three(r2):
+    run_sql("INSERT INTO shared_asset_deletions (r2_key) VALUES ('c/x/1'), ('c/x/2'), ('c/x/3')")
+    r2.objects.update({"c/x/1": 10, "c/x/2": 10})  # c/x/3 has no object: gone all the same
+
+
+class PurgeLog(logging.Handler):
+    def __init__(self):
+        super().__init__()
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+    def __enter__(self):
+        logging.getLogger("accounts.purge").addHandler(self)
+        return self
+
+    def __exit__(self, *exc):
+        logging.getLogger("accounts.purge").removeHandler(self)
+
+
+@pytest.mark.parametrize(
+    "status, code", [(501, "NotImplemented"), (400, "InvalidRequest"), (400, "InvalidArgument"), (400, "BadDigest")]
+)
+def test_a_batch_r2_refuses_is_deleted_one_key_at_a_time(client, r2, status, code):
+    queue_three(r2)
+    r2.batch_error = (status, code)
+    with PurgeLog() as logged:
+        counts = sweep(r2.store)
+    assert (counts["r2_one_by_one_batches"], counts["r2_deleted"], counts["r2_failed_batches"]) == (1, 3, 0)
+    assert queued() == set() and r2.objects == {}
+    assert len(r2.calls("POST")) == 1
+    assert sorted(r2.calls("DELETE")) == ["/{}/{}".format(fake_r2.BUCKET, k) for k in sorted(QUEUED)]
+    fallback = [r for r in logged.records if "one by one" in r.getMessage()]
+    assert len(fallback) == 1 and fallback[0].error == code
+    assert not any("c/x/" in json.dumps(vars(r), default=str) for r in logged.records)  # no keys in the log
+
+
+def test_one_key_refused_one_by_one_stays_queued_alone(client, r2):
+    queue_three(r2)
+    r2.batch_error = (501, "NotImplemented")
+    r2.refuse = {"c/x/2"}
+    counts = sweep(r2.store)
+    assert (counts["r2_deleted"], counts["r2_refused"], counts["r2_failed_batches"]) == (2, 1, 0)
+    assert queued() == {"c/x/2"} and set(r2.objects) == {"c/x/2"}
+    r2.refuse = set()
+    assert sweep(r2.store)["r2_deleted"] == 1 and queued() == set()
+
+
+@pytest.mark.parametrize(
+    "status, code",
+    [(403, "AccessDenied"), (403, "SignatureDoesNotMatch"), (400, "InvalidAccessKeyId"), (429, "SlowDown"),
+     (500, "InternalError")],
+)
+def test_an_auth_error_or_outage_on_the_batch_does_not_go_one_by_one(client, r2, status, code):
+    queue_three(r2)
+    r2.batch_error = (status, code)
+    counts = sweep(r2.store)
+    assert (counts["r2_failed_batches"], counts["r2_one_by_one_batches"], counts["r2_deleted"]) == (1, 0, 0)
+    assert queued() == QUEUED and r2.calls("DELETE") == []
 
 
 def test_a_failing_purge_does_not_stop_the_file_sweep_nor_the_other_way(monkeypatch):

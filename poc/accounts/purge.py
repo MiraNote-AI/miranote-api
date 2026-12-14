@@ -17,9 +17,10 @@ to run any number of times, in any order, on any number of hosts.
   registrations still pending after 24 hours have their R2 keys queued in
   shared_asset_deletions and their rows deleted. Then the queue (with the
   keys page and collection deletes put there) goes to R2 by DeleteObjects,
-  1,000 keys at a time, and a key leaves the queue only once R2 confirms
-  it. Without storage, or when R2 fails, the queue waits for the next
-  pass; nothing else fails.
+  1,000 keys at a time (one DeleteObject per key when R2 refuses that
+  call), and a key leaves the queue only once R2 confirms it. Without
+  storage, or when R2 fails, the queue waits for the next pass; nothing
+  else fails.
 
     .venv/bin/python purge.py      one run now, prints the counts
 """
@@ -136,7 +137,7 @@ async def delete_queued_files(engine: AsyncEngine, store: Optional[storage.Stora
     when R2 confirms it. The batch's rows stay locked until then, so a new
     registration of one of those files (which unqueues its key) waits, and
     its upload cannot be deleted. Other hosts skip locked rows."""
-    counts = {"r2_deleted": 0, "r2_refused": 0, "r2_failed_batches": 0}
+    counts = {"r2_deleted": 0, "r2_refused": 0, "r2_failed_batches": 0, "r2_one_by_one_batches": 0}
     if store is None:
         return counts
     after = ""
@@ -156,8 +157,15 @@ async def delete_queued_files(engine: AsyncEngine, store: Optional[storage.Stora
             if not keys:
                 break
             after = keys[-1]
+            stopped = None
             try:
                 deleted, refused = await store.delete(keys)
+            except storage.BatchRefused as exc:
+                # R2 refused the call itself (maybe the CRC32 header botocore
+                # sends): DeleteObject per key, which carries no body.
+                log.warning("shared file batch delete refused; deleting one by one", extra={"error": exc.code})
+                counts["r2_one_by_one_batches"] += 1
+                deleted, refused, stopped = await store.delete_each(keys)
             except storage.StorageError as exc:
                 # The batch stays queued; the next pass tries again.
                 log.warning("shared file deletes failed", extra={"error": str(exc), "keys": len(keys)})
@@ -168,6 +176,10 @@ async def delete_queued_files(engine: AsyncEngine, store: Optional[storage.Stora
                 await conn.execute(deletions.delete().where(deletions.c.r2_key.in_(confirmed)))
             counts["r2_deleted"] += len(confirmed)
             counts["r2_refused"] += len(set(refused) & set(keys))
+            if stopped is not None:
+                log.warning("shared file deletes failed", extra={"error": stopped})
+                counts["r2_failed_batches"] += 1
+                break
         if len(keys) < storage.DELETE_BATCH:
             break
     return counts

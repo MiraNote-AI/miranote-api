@@ -7,7 +7,8 @@ c/<collection_id>/<asset_id>, with no title or name in it.
 boto3, not aioboto3. Presigning is local (no network) and is most of what
 the service does with R2. The only network calls are a HEAD per pending
 file at a page save and a DeleteObjects per thousand keys in the hourly
-pass; they run in a thread (asyncio.to_thread). aioboto3 would add
+pass, or a DeleteObject per key when R2 refuses the batch call; they run
+in a thread (asyncio.to_thread). aioboto3 would add
 aiobotocore and aiohttp, and pins botocore to a narrow range. boto3 1.42 is
 the last line for Python 3.9 (README, Sharing API, Files).
 
@@ -40,6 +41,43 @@ DELETE_BATCH = 1000  # DeleteObjects takes at most 1,000 keys
 class StorageError(Exception):
     """R2 did not answer, or answered with an error. Never quotes a key's
     signature or the credentials."""
+
+
+class BatchRefused(StorageError):
+    """R2 refused DeleteObjects itself with a client error that is not about
+    the credentials (such as NotImplemented, InvalidRequest, BadDigest: R2
+    may refuse the body checksum botocore 1.42 sends). The keys can still go
+    one by one with DeleteObject, which has no body."""
+
+    def __init__(self, code: str):
+        super().__init__("DeleteObjects refused: {}".format(code))
+        self.code = code
+
+
+# Credential problems: every other call would fail the same way.
+AUTH_CODES = frozenset({
+    "AccessDenied", "InvalidAccessKeyId", "SignatureDoesNotMatch", "ExpiredToken", "InvalidToken",
+    "Unauthorized", "AuthorizationHeaderMalformed",
+})
+
+
+def _error(exc: ClientError) -> Tuple[Optional[int], str]:
+    return (
+        exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode"),
+        str(exc.response.get("Error", {}).get("Code", "")),
+    )
+
+
+def _is_auth(status: Optional[int], code: str) -> bool:
+    return status in (401, 403) or code in AUTH_CODES
+
+
+def _batch_refused(status: Optional[int], code: str) -> bool:
+    """A refusal of the request itself, not an outage (5xx but 501),
+    throttling (429) or the credentials."""
+    if _is_auth(status, code) or status == 429:
+        return False
+    return status == 501 or code == "NotImplemented" or (status is not None and 400 <= status < 500)
 
 
 def object_key(collection_id: uuid.UUID, asset_id: uuid.UUID) -> str:
@@ -110,8 +148,10 @@ class Storage:
                 Bucket=self.bucket, Delete={"Objects": [{"Key": k} for k in keys], "Quiet": False}
             )
         except ClientError as exc:
-            status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode")
-            raise StorageError("DeleteObjects answered {}".format(status)) from None
+            status, code = _error(exc)
+            if _batch_refused(status, code):
+                raise BatchRefused(code or str(status)) from None
+            raise StorageError("DeleteObjects answered {} {}".format(status, code)) from None
         except BotoCoreError as exc:
             raise StorageError(type(exc).__name__) from None
         deleted = [item["Key"] for item in answer.get("Deleted", []) if "Key" in item]
@@ -121,10 +161,37 @@ class Storage:
     async def delete(self, keys: Sequence[str]) -> Tuple[List[str], Dict[str, str]]:
         """Deletes up to DELETE_BATCH keys. Returns the keys R2 confirmed
         (a key with no object counts as deleted) and the refused ones with
-        R2's code."""
+        R2's code. BatchRefused when R2 refuses the call itself."""
         if len(keys) > DELETE_BATCH:
             raise ValueError("at most {} keys per DeleteObjects".format(DELETE_BATCH))
         return await asyncio.to_thread(self._delete, list(keys))
+
+    def _delete_each(self, keys: Sequence[str]) -> Tuple[List[str], Dict[str, str], Optional[str]]:
+        deleted: List[str] = []
+        refused: Dict[str, str] = {}
+        for key in keys:
+            try:
+                self.client.delete_object(Bucket=self.bucket, Key=key)  # 204, also with no object
+            except ClientError as exc:
+                status, code = _error(exc)
+                if status == 404 or code in ("NoSuchKey", "NotFound"):
+                    deleted.append(key)  # gone already
+                elif _is_auth(status, code):
+                    return deleted, refused, "DeleteObject answered {} {}".format(status, code)
+                else:
+                    refused[key] = code or str(status)
+                continue
+            except BotoCoreError as exc:
+                return deleted, refused, type(exc).__name__
+            deleted.append(key)
+        return deleted, refused, None
+
+    async def delete_each(self, keys: Sequence[str]) -> Tuple[List[str], Dict[str, str], Optional[str]]:
+        """One DeleteObject per key, for a batch R2 refused. Returns the
+        keys that are gone (deleted, or not there), the refused ones with
+        R2's code, and why it stopped early (the credentials or the
+        network: the rest would fail the same way), or None."""
+        return await asyncio.to_thread(self._delete_each, list(keys))
 
 
 def from_config() -> Optional[Storage]:
