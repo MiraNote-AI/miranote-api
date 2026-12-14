@@ -539,15 +539,24 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   `Retry-After` (seconds): 30 joins an hour and 20 link resets a day per
   user, 60 previews a minute per IP. Rate limits live in each process's
   memory, so each machine counts its own (A5).
-- **Client IP.** The preview's limit keys on the socket peer: nothing in
-  this service reads a forwarding header. Behind cloudflared (the beta
-  tunnel) or Fly's proxy every caller has the proxy's address, so the
-  limit is one bucket of 60 a minute for everyone. Before the preview is
-  public, key it on the proxy's header from a trusted peer only:
-  `Fly-Client-IP` on Fly, `CF-Connecting-IP` behind Cloudflare (which
-  cloudflared also sends), or uvicorn's `--proxy-headers` with
-  `--forwarded-allow-ips` set to the proxy. Design 6.5 also suggests a
-  Cloudflare rate-limiting rule on `share.miranote.app`.
+- **Client IP** (`sharing.client_ip`). The preview's per-IP limit counts
+  `CF-Connecting-IP` when the connection comes from loopback (127.0.0.1
+  or ::1) and the header holds one address. The beta's cloudflared runs
+  on the same Mac, connects from loopback and passes on that header,
+  which Cloudflare sets to the visitor's address. From any other peer the
+  header is ignored and the peer counts, since anyone can send it; a
+  loopback request without it counts as the peer too.
+  - Anything else on the Mac also connects from loopback, so it is
+    trusted like cloudflared.
+  - uvicorn's proxy headers come first. They are on by default and trust
+    127.0.0.1, so a loopback request with `X-Forwarded-For` reaches the
+    service with that header's last entry other than 127.0.0.1 as its
+    peer, and counts as that address.
+  - An IPv6 visitor counts per address, not per /64.
+  - If the service moves to Fly, its proxy is not on loopback, and every
+    preview would count as the proxy: read `Fly-Client-IP` then, from
+    Fly's proxy only. Design 6.5 also suggests a Cloudflare
+    rate-limiting rule on `share.miranote.app`.
 
 ## Keys
 

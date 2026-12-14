@@ -1049,13 +1049,76 @@ def test_60_public_lookups_a_minute_per_ip_then_429_with_retry_after(client):
         assert preview(client, token_or_bad).status_code in (200, 404)
     r = preview(client, token)
     assert r.status_code == 429 and reason(r) == "rate_limited" and r.headers["Retry-After"] == "60"
-    # The key is the socket peer (TestClient's is "testclient"); another
-    # address has its own minute.
+    # The key is the peer (TestClient's is "testclient", not loopback);
+    # another address has its own minute.
     limiter = main.app.state.share_limits.lookups
     assert set(limiter._hits) == {"testclient"}
     assert limiter.hit("203.0.113.7") is None
     clock.now += 60
     assert preview(client, token).status_code == 200
+
+
+def previews_from(peer, token, *headers):
+    """One preview per headers dict, through the app, from a connection
+    whose peer is `peer` (the ASGI client address, which uvicorn sets).
+    Returns the status codes and the lookup limiter's count per key."""
+
+    async def run():
+        async with main.app.router.lifespan_context(main.app):
+            limiter = main.app.state.share_limits.lookups
+            limiter.clock = Clock()
+            transport = httpx.ASGITransport(app=main.app, client=(peer, 50123))
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as c:
+                codes = [(await c.get("/shared/links/" + token, headers=h)).status_code for h in headers]
+            return codes, {key: len(hits) for key, hits in limiter._hits.items()}
+
+    return asyncio.run(run())
+
+
+def cf(address):
+    return {"CF-Connecting-IP": address}
+
+
+@pytest.fixture
+def live_token(clean_db):
+    with TestClient(main.app) as client:
+        _, _, link_id = party(client)
+    return token_for(link_id)
+
+
+@pytest.mark.parametrize("peer", ["127.0.0.1", "::1"])
+def test_from_a_loopback_peer_the_preview_limit_counts_cf_connecting_ip(live_token, peer):
+    codes, counts = previews_from(peer, live_token, cf("198.51.100.7"), cf("198.51.100.7"))
+    assert codes == [200, 200]
+    assert counts == {"198.51.100.7": 2}
+
+
+def test_from_any_other_peer_cf_connecting_ip_is_ignored(live_token):
+    codes, counts = previews_from("203.0.113.5", live_token, cf("198.51.100.7"), cf("198.51.100.8"))
+    assert codes == [200, 200]
+    assert counts == {"203.0.113.5": 2}
+
+
+@pytest.mark.parametrize("peer", ["127.0.0.1", "::1", "203.0.113.5"])
+def test_without_the_header_the_peer_counts(live_token, peer):
+    assert previews_from(peer, live_token, {}) == ([200], {peer: 1})
+
+
+def test_two_header_addresses_have_a_minute_each(live_token):
+    a, b = cf("198.51.100.7"), cf("198.51.100.8")
+    codes, counts = previews_from("127.0.0.1", live_token, *([a] * 60 + [a, b, {}, a]))
+    assert codes == [200] * 60 + [429, 200, 200, 429]
+    assert counts == {"198.51.100.7": 60, "198.51.100.8": 1, "127.0.0.1": 1}
+
+
+def test_a_header_that_is_not_one_address_counts_as_the_peer(live_token):
+    headers = [cf(""), cf("unknown"), cf("198.51.100.7, 198.51.100.8")]
+    assert previews_from("127.0.0.1", live_token, *headers) == ([200] * 3, {"127.0.0.1": 3})
+
+
+def test_the_header_address_counts_in_one_spelling(live_token):
+    headers = [cf("2001:DB8::0001"), cf("2001:db8::1")]
+    assert previews_from("::1", live_token, *headers) == ([200, 200], {"2001:db8::1": 2})
 
 
 def test_the_rate_limiter_drops_idle_keys():

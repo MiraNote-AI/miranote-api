@@ -30,9 +30,10 @@ limit, link fetches and resets against each other, and every membership
 change against the others.
 
 The rate limits (design 6.5) are in this process's memory (A5): a second
-machine has its own. The counts behind the collection limits come from the
-database. Tokens never reach a log line (main.py writes the preview's path
-without it).
+machine has its own. The preview's per-IP limit takes the address from
+cloudflared's header on loopback only (client_ip). The counts behind the
+collection limits come from the database. Tokens never reach a log line
+(main.py writes the preview's path without it).
 """
 
 from __future__ import annotations
@@ -41,6 +42,7 @@ import base64
 import datetime as dt
 import hashlib
 import hmac
+import ipaddress
 import logging
 import math
 import re
@@ -273,11 +275,33 @@ def _limit(limiter: RateLimiter, key: str) -> None:
         )
 
 
+# cloudflared runs on the same Mac as the service and connects from here.
+LOOPBACK = frozenset({"127.0.0.1", "::1"})
+
+
 def client_ip(request: Request) -> str:
-    """The socket peer. Nothing in this service reads a forwarding header
-    yet; behind cloudflared or Fly's proxy every caller is the proxy, so the
-    lookup limit is then one bucket for everyone (README, Sharing API)."""
-    return request.client.host if request.client else "unknown"
+    """The address the preview's per-IP limit counts.
+
+    From a loopback peer, `CF-Connecting-IP` when it holds one address: the
+    beta's cloudflared runs on the same Mac, connects from loopback and
+    passes on that header, which Cloudflare sets to the visitor's address.
+    From any other peer the header is ignored, since anyone can send it,
+    and the peer counts. No other proxy's header is read (Fly's
+    `Fly-Client-IP`: README, Sharing API, Client IP).
+
+    The peer is the one uvicorn reports. With run.sh's flags uvicorn's proxy
+    headers are on and trust 127.0.0.1, so a loopback request that carries
+    `X-Forwarded-For` arrives with that header's last entry other than
+    127.0.0.1 as its peer, and counts as that address."""
+    peer = request.client.host if request.client else None
+    if peer in LOOPBACK:
+        forwarded = request.headers.get("cf-connecting-ip")
+        if forwarded is not None:
+            try:
+                return str(ipaddress.ip_address(forwarded.strip()))
+            except ValueError:
+                pass  # not one address: the peer counts
+    return peer or "unknown"
 
 
 # --- Helpers ------------------------------------------------------------------
