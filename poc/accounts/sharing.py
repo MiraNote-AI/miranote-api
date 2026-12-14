@@ -1,8 +1,8 @@
 """Shared collections: profiles, collections, members, invite links and
 join (collaboration v0, api #174). The collaboration design
 (MiraNote-AI/.github#40), sections 1.1-1.3, 3, 6.2 routes 1-4 and 6-12,
-6.3 and 6.5. Pages and files come with api #175, sync with #176, and the
-content rules of leave and remove with #177.
+6.3 and 6.5. Pages and files are in sharing_pages.py (api #175), sync
+comes with #176, and the content rules of leave and remove with #177.
 
     GET    /shared/profile                                -> {"display_name"}
     PUT    /shared/profile               {display_name}   -> the same
@@ -61,9 +61,11 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 import auth
+import storage
 from auth import current_user
 from models import User
 from sharing_models import (
+    SharedAsset,
     SharedBlock,
     SharedChange,
     SharedCollection,
@@ -83,6 +85,7 @@ collections = SharedCollection.__table__
 members = SharedMember.__table__
 links = SharedLink.__table__
 pages = SharedPage.__table__
+assets = SharedAsset.__table__
 changes = SharedChange.__table__
 blocks = SharedBlock.__table__
 
@@ -131,19 +134,29 @@ RIGHTS: Dict[str, frozenset] = {
 
 
 class ShareError(Exception):
-    """An error answer, {"reason", "detail"} (design 6.2). Raised inside a
-    transaction, it also rolls that transaction back."""
+    """An error answer, {"reason", "detail"} (design 6.2), with any `extra`
+    fields flat beside them (current_version, used and limit: api #175).
+    Raised inside a transaction, it also rolls that transaction back."""
 
-    def __init__(self, status: int, reason: str, detail: str, headers: Optional[Dict[str, str]] = None):
+    def __init__(
+        self,
+        status: int,
+        reason: str,
+        detail: str,
+        headers: Optional[Dict[str, str]] = None,
+        extra: Optional[Dict[str, Any]] = None,
+    ):
         super().__init__(reason)
         self.status = status
         self.reason = reason
         self.detail = detail
         self.headers = headers
+        self.extra = extra or {}
 
 
 async def share_error_handler(request: Request, exc: ShareError) -> JSONResponse:
-    return JSONResponse({"reason": exc.reason, "detail": exc.detail}, status_code=exc.status, headers=exc.headers)
+    body = dict(exc.extra, reason=exc.reason, detail=exc.detail)
+    return JSONResponse(body, status_code=exc.status, headers=exc.headers)
 
 
 def invalid_request(exc: RequestValidationError) -> JSONResponse:
@@ -256,6 +269,7 @@ class RateLimiter:
 JOINS_PER_HOUR = 30
 RESETS_PER_DAY = 20
 LOOKUPS_PER_MINUTE = 60
+WRITES_PER_MINUTE = 60  # page writes (api #175)
 
 
 class Limits:
@@ -265,6 +279,9 @@ class Limits:
         self.joins = RateLimiter(JOINS_PER_HOUR, 3600, clock)  # per user
         self.resets = RateLimiter(RESETS_PER_DAY, 86400, clock)  # per user
         self.lookups = RateLimiter(LOOKUPS_PER_MINUTE, 60, clock)  # per IP, the public preview
+        # Per user: routes 13, 15 and 16. Not 17: file registrations are
+        # bounded by the file sizes and the quota (api #175).
+        self.writes = RateLimiter(WRITES_PER_MINUTE, 60, clock)
 
 
 def _limit(limiter: RateLimiter, key: str) -> None:
@@ -817,6 +834,32 @@ async def revoke_link(
 # --- 11, 12: the preview and join -----------------------------------------------------
 
 
+async def _cover_url(request: Request, conn: AsyncConnection, collection: Any) -> Optional[str]:
+    """A 1 h GET URL (design 6.3) for the snapshot of the cover page, or of
+    the newest page that has one when no cover is set; None without one,
+    or without storage. Signed here, with no call to R2."""
+    store = request.app.state.storage
+    if store is None:
+        return None
+    query = (
+        select(assets.c.id)
+        .select_from(pages.join(assets, assets.c.id == pages.c.snapshot_asset_id))
+        .where(
+            pages.c.collection_id == collection.id,
+            assets.c.collection_id == collection.id,
+            assets.c.state == "ready",
+        )
+    )
+    if collection.cover_page_id is not None:
+        query = query.where(pages.c.id == collection.cover_page_id)
+    else:
+        query = query.order_by(pages.c.created_at.desc(), pages.c.id).limit(1)
+    snapshot = (await conn.execute(query)).scalar_one_or_none()
+    if snapshot is None:
+        return None
+    return store.presign_get(storage.object_key(collection.id, snapshot))
+
+
 async def _optional_user(request: Request, authorization: Optional[str]) -> Optional[uuid.UUID]:
     """The caller when they send a valid access token; anyone else is
     anonymous here (an expired token gets the public answer, not a 401)."""
@@ -830,9 +873,9 @@ async def _optional_user(request: Request, authorization: Optional[str]) -> Opti
 
 @router.get("/shared/links/{token}")
 async def preview_link(token: str, request: Request, authorization: Optional[str] = Header(None)):
-    """Public, auth optional. The collection's title, owner name and counts
-    for the join sheet, and whether the caller is already a member.
-    `cover_url` is null until api #175 brings R2 and page snapshots."""
+    """Public, auth optional. The collection's title, owner name, counts
+    and cover image for the join sheet, and whether the caller is already a
+    member."""
     _limit(request.app.state.share_limits.lookups, client_ip(request))
     link_id = read_token(request.app.state.share_link_key, token)
     if link_id is None:
@@ -850,6 +893,7 @@ async def preview_link(token: str, request: Request, authorization: Optional[str
                 select(func.count()).select_from(pages).where(pages.c.collection_id == collection.id)
             )
         ).scalar_one()
+        cover_url = await _cover_url(request, conn, collection)
         viewer = await _optional_user(request, authorization)
         member = viewer is not None and await _role(conn, collection.id, viewer) in ACTIVE_ROLES
     return {
@@ -858,7 +902,7 @@ async def preview_link(token: str, request: Request, authorization: Optional[str
             "owner_name": owner_name,
             "member_count": member_count,
             "page_count": page_count,
-            "cover_url": None,
+            "cover_url": cover_url,
         },
         "role": link.role,
         "expires_at": _iso(link.expires_at),

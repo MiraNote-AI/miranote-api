@@ -50,6 +50,10 @@ os.environ["ACCOUNTS_INTERNAL_SECRET"] = INTERNAL_SECRET
 # The invite-link key for this run (api #174); tests that rotate set their own.
 SHARE_LINK_KEY = "test-share-link-key-0123456789abcdef"
 os.environ["SHARE_LINK_KEY"] = SHARE_LINK_KEY
+# No real bucket, whatever the shell holds (api #175): the app starts
+# without storage, and tests that need it install tests/fake_r2.py.
+for _name in ("R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+    os.environ.pop(_name, None)
 
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402

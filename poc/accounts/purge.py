@@ -12,6 +12,15 @@ to run any number of times, in any order, on any number of hosts.
   not.
   app_store_notifications never held an owner: payloads are stored
   without appAccountToken (appstore.py).
+- Shared files (collaboration design 6.4, api #175), after the purge and
+  retention, in their own transactions: files unreferenced for 7 days and
+  registrations still pending after 24 hours have their R2 keys queued in
+  shared_asset_deletions and their rows deleted. Then the queue (with the
+  keys page and collection deletes put there) goes to R2 by DeleteObjects,
+  1,000 keys at a time (one DeleteObject per key when R2 refuses that
+  call), and a key leaves the queue only once R2 confirms it. Without
+  storage, or when R2 fails, the queue waits for the next pass; nothing
+  else fails.
 
     .venv/bin/python purge.py      one run now, prints the counts
 """
@@ -23,14 +32,16 @@ import datetime as dt
 import logging
 import sys
 import uuid
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from sqlalchemy import Interval, delete, func, literal, literal_column
+from sqlalchemy import Interval, delete, func, literal, literal_column, select, text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 import config
 import db
+import storage
 from models import AiUsage, AppAttestKey, AppStoreNotification, Session, Subscription, TasteEvent, User
+from sharing_models import SharedAssetDeletion
 
 log = logging.getLogger("accounts.purge")
 
@@ -39,6 +50,11 @@ FIRST_PURGE_DELAY = dt.timedelta(seconds=60)
 PURGE_INTERVAL = dt.timedelta(hours=1)
 
 users = User.__table__
+deletions = SharedAssetDeletion.__table__
+
+# Shared files (design 6.4): how long an unused file is kept.
+UNREFERENCED_KEEP = dt.timedelta(days=7)  # a save may name it again (design 2.2)
+PENDING_KEEP = dt.timedelta(hours=24)  # registered, never saved in a page
 
 
 def _older_than(column: Any, now: dt.datetime, interval: str) -> Any:
@@ -94,28 +110,128 @@ async def run_once(engine: AsyncEngine, now: dt.datetime) -> Dict[str, int]:
     return counts
 
 
-async def run_forever(engine: AsyncEngine) -> None:
+_QUEUE = (
+    "WITH gone AS (DELETE FROM shared_assets WHERE {} RETURNING collection_id, id) "
+    "INSERT INTO shared_asset_deletions (r2_key) "
+    "SELECT 'c/' || collection_id::text || '/' || id::text FROM gone ON CONFLICT (r2_key) DO NOTHING"
+)
+
+
+async def queue_shared_files(conn: AsyncConnection, now: dt.datetime) -> Dict[str, int]:
+    """Queues the R2 keys of files unreferenced for UNREFERENCED_KEEP and
+    of registrations pending for PENDING_KEEP, and deletes their rows. A
+    save that names such a file meanwhile holds its row (FOR UPDATE), and
+    this DELETE then sees it referenced or ready and leaves it."""
+    unreferenced = (
+        await conn.execute(text(_QUEUE.format("unreferenced_since < :t")), {"t": now - UNREFERENCED_KEEP})
+    ).rowcount
+    pending = (
+        await conn.execute(text(_QUEUE.format("state = 'pending' AND created_at < :t")), {"t": now - PENDING_KEEP})
+    ).rowcount
+    return {"shared_files_unreferenced": unreferenced, "shared_files_pending": pending}
+
+
+async def delete_queued_files(engine: AsyncEngine, store: Optional[storage.Storage]) -> Dict[str, int]:
+    """Sends the queue to R2, storage.DELETE_BATCH keys per DeleteObjects,
+    each key once per pass (in key order). A key leaves the queue only
+    when R2 confirms it. The batch's rows stay locked until then, so a new
+    registration of one of those files (which unqueues its key) waits, and
+    its upload cannot be deleted. Other hosts skip locked rows."""
+    counts = {"r2_deleted": 0, "r2_refused": 0, "r2_failed_batches": 0, "r2_one_by_one_batches": 0}
+    if store is None:
+        return counts
+    after = ""
+    while True:
+        async with engine.begin() as conn:
+            keys = list(
+                (
+                    await conn.execute(
+                        select(deletions.c.r2_key)
+                        .where(deletions.c.r2_key > after)
+                        .order_by(deletions.c.r2_key)
+                        .limit(storage.DELETE_BATCH)
+                        .with_for_update(skip_locked=True)
+                    )
+                ).scalars()
+            )
+            if not keys:
+                break
+            after = keys[-1]
+            stopped = None
+            try:
+                deleted, refused = await store.delete(keys)
+            except storage.BatchRefused as exc:
+                # R2 refused the call itself (maybe the CRC32 header botocore
+                # sends): DeleteObject per key, which carries no body.
+                log.warning("shared file batch delete refused; deleting one by one", extra={"error": exc.code})
+                counts["r2_one_by_one_batches"] += 1
+                deleted, refused, stopped = await store.delete_each(keys)
+            except storage.StorageError as exc:
+                # The batch stays queued; the next pass tries again.
+                log.warning("shared file deletes failed", extra={"error": str(exc), "keys": len(keys)})
+                counts["r2_failed_batches"] += 1
+                break
+            confirmed = set(deleted) & set(keys)
+            if confirmed:
+                await conn.execute(deletions.delete().where(deletions.c.r2_key.in_(confirmed)))
+            counts["r2_deleted"] += len(confirmed)
+            counts["r2_refused"] += len(set(refused) & set(keys))
+            if stopped is not None:
+                log.warning("shared file deletes failed", extra={"error": stopped})
+                counts["r2_failed_batches"] += 1
+                break
+        if len(keys) < storage.DELETE_BATCH:
+            break
+    return counts
+
+
+async def sweep_shared_files(
+    engine: AsyncEngine, store: Optional[storage.Storage], now: dt.datetime
+) -> Dict[str, int]:
+    """The shared-file step of the hourly pass (design 6.4)."""
+    async with engine.begin() as conn:
+        counts = await queue_shared_files(conn, now)
+    counts.update(await delete_queued_files(engine, store))
+    async with engine.connect() as conn:
+        counts["r2_queued"] = (await conn.execute(select(func.count()).select_from(deletions))).scalar_one()
+    if store is None and counts["r2_queued"]:
+        log.warning("shared file deletes wait: storage not configured", extra={"queued": counts["r2_queued"]})
+    log.info("shared file sweep", extra=counts)
+    return counts
+
+
+async def run_forever(engine: AsyncEngine, store: Optional[storage.Storage] = None) -> None:
     """main.py runs this for the service's lifetime: FIRST_PURGE_DELAY
-    after start, then every PURGE_INTERVAL. A failed run is logged and
-    retried at the next one."""
+    after start, then every PURGE_INTERVAL. Each pass is the purge and
+    retention, then the shared-file sweep; a failure of either is logged,
+    does not stop the other, and is retried at the next pass."""
     delay = FIRST_PURGE_DELAY
     while True:
         await asyncio.sleep(delay.total_seconds())
         delay = PURGE_INTERVAL
+        now = dt.datetime.now(dt.timezone.utc)
         try:
-            await run_once(engine, dt.datetime.now(dt.timezone.utc))
+            await run_once(engine, now)
         except Exception as exc:  # noqa: BLE001 -- the next run retries
             log.warning("purge run failed", extra={"error": type(exc).__name__})
+        try:
+            await sweep_shared_files(engine, store, now)
+        except Exception as exc:  # noqa: BLE001 -- the next run retries
+            log.warning("shared file sweep failed", extra={"error": type(exc).__name__})
 
 
 async def _main() -> int:
     engine = db.create_engine(config.database_url())
     try:
-        counts = await run_once(engine, dt.datetime.now(dt.timezone.utc))
+        now = dt.datetime.now(dt.timezone.utc)
+        counts = await run_once(engine, now)
+        swept = await sweep_shared_files(engine, storage.from_config(), now)
     finally:
         await engine.dispose()
     for table, count in counts.items():
         print("{}: {} row(s) deleted".format(table, count))
+    for step, count in swept.items():
+        print("{}: {}".format(step, count))
     return 0
 
 
