@@ -12,7 +12,9 @@ V2 (section 5). Step 6: account deletion, the purge and retention jobs
 off unless `TASTE_EVENTS_ENABLED=1`. Collaboration v0 (api #173): the
 `shared_*` tables of the [collaboration design](https://github.com/MiraNote-AI/.github/issues/40#issuecomment-7521404752)
 (MiraNote-AI/.github#40), section 4.1, in migration `0006` and
-`sharing_models.py`; the `/shared/*` routes come in later steps.
+`sharing_models.py`. api #174: the profile, collection, member, invite link
+and join routes under `/shared/*` (`sharing.py`, Sharing API below); pages,
+files and sync come with api #175 and #176.
 
 Stack: FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 17.
 Only standard Postgres, written for a transaction-mode pooler (no statement
@@ -45,7 +47,7 @@ cache, no session-level `SET`), so Neon's pooled URL works as is.
 cd poc/accounts
 python3.9 -m venv .venv
 .venv/bin/pip install -r requirements.txt
-cp .env.example .env        # fill DATABASE_URL, ACCOUNTS_SIGNING_KEY, ACCOUNTS_INTERNAL_SECRET
+cp .env.example .env        # fill DATABASE_URL, ACCOUNTS_SIGNING_KEY, ACCOUNTS_INTERNAL_SECRET, SHARE_LINK_KEY
 ```
 
 `DATABASE_URL` is required; there is no default. Neon's pooled connection
@@ -56,6 +58,17 @@ which asyncpg does not support. `.env` is gitignored; never commit it.
 `ACCOUNTS_SIGNING_KEY` is required too: the EC P-256 private key (PEM)
 that signs our access tokens (see Keys below). There is no beta-token
 gate on this service: every route checks its own credential.
+
+`SHARE_LINK_KEY` is required as well (api #174): the key of the invite
+links of shared collections, at least 32 characters. The service does not
+start without it. Make one:
+
+```bash
+python3 -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Links are rebuilt from it, never stored, so changing it kills every link
+at once (the emergency switch, Sharing API below).
 
 ## Sign-in API
 
@@ -163,15 +176,18 @@ last two accounts rows rely on host jobs that are not in this repo yet
 R2 30-day lifecycle rule); the policy can state them only once those run.
 
 The four `shared_*` rows are sharing as designed (collaboration design 9.1
-and 9.4). Only the tables exist so far (api #173). The foreign keys already
-take a deleted account's profile, memberships, blocks and presence, and
-null its id on links and reports. Not built yet: the routes, the sharing
+and 9.4). The tables (api #173) and the collection, member and link routes
+(api #174) exist. The foreign keys already take a deleted account's
+profile, memberships, blocks and presence, and null its id on links and
+reports. Not built yet: the page and file routes (api #175), the sharing
 purge (api #177: it deletes the account's pages and files and passes its
 collections on) and the 30-day prune of `shared_changes`. Until #177 lands,
 an account that owns a collection or wrote a shared page or file cannot be
 purged: the hourly pass that tries fails as a whole, and signing in again
-with its Apple ID fails (`tests/test_delete.py`). The policy can state these
-rows only once those run.
+with its Apple ID fails (`tests/test_delete.py`). Since api #174 a user can
+create such a collection (`PUT /shared/collections/{id}`), so these routes
+must not reach a live service before #177's purge step (Sharing API below).
+The policy can state these rows only once those run.
 
 ## Taste events
 
@@ -436,6 +452,112 @@ is looked up in Production, or Sandbox with `--sandbox`. A chain that
 fails is skipped and listed at the end, and the command exits 1; rerun it
 with those ids.
 
+## Sharing API
+
+Shared collections (collaboration v0, api #174): `sharing.py`, design
+sections 1.1-1.3, 3, 6.2 routes 1-4 and 6-12, 6.3 and 6.5 of the
+[collaboration design](https://github.com/MiraNote-AI/.github/issues/40#issuecomment-7521404752).
+Pages and files (api #175), sync (#176) and the content rules of leave,
+remove and account deletion (#177) come later.
+
+**Order (from the review of #173).** `shared_collections.owner_id` has no
+cascade, so until #177's purge step runs, an account that owns a
+collection cannot be deleted, and it stops the whole hourly purge pass
+(Data retention above). This can merge to dev, but must not be deployed to
+a live accounts service before #177's purge step.
+
+| # | route | auth | body | answer |
+|---|---|---|---|---|
+| 1 | `GET /shared/profile` | user | | `{"display_name": "Ann" \| null}` |
+| 2 | `PUT /shared/profile` | user | `{"display_name"}` | `{"display_name"}`; 422 `invalid_name` |
+| 3 | `PUT /shared/collections/{id}` | user | `{"title"}` | 201 created (the caller is owner) / 200 renamed (owner): the collection; 409 `collection_limit`; 422 `invalid_title` |
+| 4 | `DELETE /shared/collections/{id}` | owner | | 204; the files' R2 keys are queued |
+| 6 | `PATCH /shared/collections/{id}/members/{user_id}` | owner | `{"role": "editor" \| "viewer"}` | the member; 409 `owner_must_transfer` (own role), `collection_full`, `collection_limit`; 422 `invalid_role` |
+| 7 | `DELETE /shared/collections/{id}/members/{user_id}` | self / owner | | 204: leave (self; the owner gets 409 `owner_must_transfer`) or remove (owner) |
+| 8 | `POST /shared/collections/{id}/owner` | owner | `{"user_id"}` | `{"collection_id", "owner_id", "role": "editor"}`; 409 `not_an_editor`, `collection_limit` |
+| 9 | `POST /shared/collections/{id}/links` | owner, editor | `{"role", "reset": false}` | `{"link_id", "role", "url", "expires_at"}`; `reset` is owner only; 422 `invalid_role`; 429 |
+| 10 | `DELETE /shared/collections/{id}/links/{link_id}` | owner | | 204, also when already revoked |
+| 11 | `GET /shared/links/{token}` | public, optional | | `{"collection": {"title", "owner_name", "member_count", "page_count", "cover_url"}, "role", "expires_at", "member"}`; 404; 410; 429 |
+| 12 | `POST /shared/links/{token}/join` | user | `{"display_name"?}` | `{"collection_id", "role"}`; 403 `cannot_join`; 409 `collection_full`, `collection_limit`, `profile_required`; 410; 429 |
+
+A collection is `{"id", "title", "owner_id", "seq", "created_at",
+"updated_at"}`; a member is `{"user_id", "role", "display_name",
+"joined_at"}`.
+
+- **Errors** are `{"reason", "detail"}`. 404 `not_found` for an id the
+  caller cannot see (an unknown collection, or a member or link not in
+  it). 403 `not_member` when the caller is not, or no longer, in the
+  collection. 403 `forbidden_role` when their role does not allow it. A
+  body or id that does not parse is 422 `invalid_request`. 401 comes from
+  `current_user`, as on every accounts route.
+- **Rights** (design 3, Q5) are one table in code, `sharing.RIGHTS`. The
+  owner renames, deletes, changes roles, removes, transfers, and resets or
+  revokes links. Owner and editors get the existing links. Editors and
+  viewers leave; the owner first names an editor as the new owner (route
+  8), who becomes owner while the old owner becomes an editor.
+- **Members.** At most 10 per collection, the owner included (Q13). A
+  removed member keeps a row with role `removed`: an old link answers 403
+  `cannot_join`. The owner's `PATCH` back to a role brings them back in;
+  the owner's `DELETE` of that row lets them join again. Leaving deletes
+  the row, so a member who left can join again. Leave and remove end the
+  membership only; their content rules are #177's.
+- **Join.** A member already in gets their own role back, whatever the
+  link. Otherwise the link must work (410), the owner must not have
+  removed or blocked the caller (403 `cannot_join`), the collection must
+  have room (409 `collection_full`) and the caller fewer than 100 joined
+  collections (409 `collection_limit`). A caller without a display name
+  sends `display_name`, or gets 409 `profile_required`.
+- **Links.** At most one live link per role, made when first asked for,
+  valid 14 days (Q14). The URL is `https://share.miranote.app/s/<token>`,
+  the token `base64url(link_id || HMAC-SHA256(SHARE_LINK_KEY,
+  link_id)[:16])` (43 characters), compared in constant time. Nothing
+  secret is stored; changing `SHARE_LINK_KEY` kills every link. An unknown
+  or altered token is 404 `not_found`; a link that no longer works is 410
+  `link_expired`, `link_revoked` or `collection_deleted`. Both bodies say
+  nothing about the collection. The request log writes the path as
+  `/shared/links/{token}`.
+- **The preview** (route 11) needs no token; with a valid one, `member`
+  says whether the caller is in the collection (an invalid one counts as
+  none). `cover_url` is always `null` until api #175 brings R2.
+- **Deleting a collection** queues `c/<collection_id>/<asset_id>` of each
+  of its files in `shared_asset_deletions`, in the same transaction, then
+  deletes it with its members, links, pages, files and changes. The R2
+  deletes run in the hourly pass of api #175; nothing here calls R2.
+- **Change feed.** Every collection create, rename and ownership transfer
+  writes a `collection` change, and every membership change a `member`
+  change (`ref_id` = the member's user id), into `shared_changes`. Each
+  takes the next `seq` with `UPDATE shared_collections SET seq = seq + 1`
+  in the same transaction (design 4.1). A request that changes nothing
+  writes nothing. Links are not in the feed.
+- **Concurrency.** Every write locks the collection's row first, then
+  checks the caller's role, then writes. So two joins near the limit, a
+  join and a reset of its link, and two owner actions at once run one
+  after the other (`tests/test_sharing.py`, "concurrency").
+- **Limits** (design 6.5). Counted in the database: 50 owned and 100
+  joined (editor or viewer) collections per user, 409 `collection_limit`;
+  10 members, 409 `collection_full`. Rate limits, 429 `rate_limited` with
+  `Retry-After` (seconds): 30 joins an hour and 20 link resets a day per
+  user, 60 previews a minute per IP. Rate limits live in each process's
+  memory, so each machine counts its own (A5).
+- **Client IP** (`sharing.client_ip`). The preview's per-IP limit counts
+  `CF-Connecting-IP` when the connection comes from loopback (127.0.0.1
+  or ::1) and the header holds one address. The beta's cloudflared runs
+  on the same Mac, connects from loopback and passes on that header,
+  which Cloudflare sets to the visitor's address. From any other peer the
+  header is ignored and the peer counts, since anyone can send it; a
+  loopback request without it counts as the peer too.
+  - Anything else on the Mac also connects from loopback, so it is
+    trusted like cloudflared.
+  - uvicorn's proxy headers come first. They are on by default and trust
+    127.0.0.1, so a loopback request with `X-Forwarded-For` reaches the
+    service with that header's last entry other than 127.0.0.1 as its
+    peer, and counts as that address.
+  - An IPv6 visitor counts per address, not per /64.
+  - If the service moves to Fly, its proxy is not on loopback, and every
+    preview would count as the proxy: read `Fly-Client-IP` then, from
+    Fly's proxy only. Design 6.5 also suggests a Cloudflare
+    rate-limiting rule on `share.miranote.app`.
+
 ## Keys
 
 The kid is the RFC 7638 thumbprint of the public key, so there is nothing
@@ -483,7 +605,9 @@ first query); `/health` says so until it does.
 On the Mac that runs the beta services (any user; paths below are relative
 to the repo checkout):
 
-1. Pull, then do Setup above and `alembic upgrade head`.
+1. Pull, then do Setup above and `alembic upgrade head`. Since api #174,
+   `.env` needs `SHARE_LINK_KEY`, and the `/shared/*` routes must not go
+   live before api #177's purge step (Sharing API above).
 2. Start it: `poc/accounts/run.sh` (or under launchd, see
    `scripts/launchd/README.md`; it is not in `start_backends.sh` yet).
 3. In the beta tunnel's cloudflared config (the file the tunnel service

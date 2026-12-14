@@ -47,6 +47,9 @@ os.environ["ACCOUNTS_SIGNING_KEY"] = new_ec_key_pem()
 os.environ.pop("ACCOUNTS_PREVIOUS_PUBLIC_KEY", None)
 INTERNAL_SECRET = "test-internal-secret"
 os.environ["ACCOUNTS_INTERNAL_SECRET"] = INTERNAL_SECRET
+# The invite-link key for this run (api #174); tests that rotate set their own.
+SHARE_LINK_KEY = "test-share-link-key-0123456789abcdef"
+os.environ["SHARE_LINK_KEY"] = SHARE_LINK_KEY
 
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402

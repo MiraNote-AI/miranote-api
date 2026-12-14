@@ -82,6 +82,29 @@ def internal_secret() -> str:
     return secret
 
 
+# Invite links of shared collections (collaboration design 6.3): a token
+# is base64url(link_id || HMAC-SHA256(SHARE_LINK_KEY, link_id)[:16]), so
+# nothing secret is stored and any token can be rebuilt from its link id.
+SHARE_LINK_KEY_MIN_LENGTH = 32
+
+
+def share_link_key() -> bytes:
+    """The HMAC key of invite-link tokens. Required, like
+    ACCOUNTS_SIGNING_KEY: a service that made up its own key would answer
+    404 for every link it handed out before a restart. Rotating it kills
+    every link at once (the emergency switch). Errors never quote it."""
+    key = os.environ.get("SHARE_LINK_KEY", "").strip()
+    if not key:
+        raise RuntimeError("SHARE_LINK_KEY is not set -- put it in poc/accounts/.env (see README.md)")
+    if len(key) < SHARE_LINK_KEY_MIN_LENGTH:
+        raise RuntimeError(
+            "SHARE_LINK_KEY is shorter than {} characters -- make one as README.md says".format(
+                SHARE_LINK_KEY_MIN_LENGTH
+            )
+        )
+    return key.encode()
+
+
 # Tier 2 taste events (design 4.2). POST /events answers 404 unless this is
 # 1, so nothing is collected before the privacy policy and App Privacy
 # label say so.
