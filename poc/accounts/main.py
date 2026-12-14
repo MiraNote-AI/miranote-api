@@ -15,7 +15,8 @@ TASTE_EVENTS_ENABLED=1. api #41: the shared beta token reserves and is
 daily-capped too (/usage/reserve_beta, caps in budget.py) while the AI
 services run with METER_BETA_TOKENS on. Collaboration v0 (api #174):
 shared collections, members, invite links and join (sharing.py); api
-#175: shared pages and files on R2 (sharing_pages.py, storage.py).
+#175: shared pages and files on R2 (sharing_pages.py, storage.py), whose
+unused files the hourly pass deletes (purge.py).
 
     GET /health -> {"status", "db"}; 503 when the database does not answer
     /auth/*, /.well-known/jwks.json, /me, DELETE /me -> see auth.py
@@ -126,7 +127,7 @@ async def lifespan(app: FastAPI):
     app.state.storage = storage.from_config()
     ok = await db.ping(app.state.engine, config.HEALTH_DB_TIMEOUT_SECONDS)
     log.info("startup", extra={"db": "ok" if ok else "unreachable"})
-    purge_task = asyncio.create_task(purge.run_forever(app.state.engine))
+    purge_task = asyncio.create_task(purge.run_forever(app.state.engine, app.state.storage))
     try:
         yield
     finally:

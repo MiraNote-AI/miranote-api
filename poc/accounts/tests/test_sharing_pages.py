@@ -4,11 +4,12 @@ HTTP level (tests/fake_r2.py): nothing leaves the process.
 
 Docs are built here the way the phone writes them (ios SharedPageDoc:
 camelCase Memory keys, upper-case uuids, dates with milliseconds and Z).
-storage is imported only inside the r2 fixture, so on a branch without it
-each test fails on its own."""
+storage and purge's new functions are used only inside tests, so on a
+branch without them each test fails on its own."""
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import json
 import uuid
@@ -16,11 +17,14 @@ from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy.pool import NullPool
 
+import db
 import main
+import purge
 import sharing
 from tests import fake_r2
-from tests.conftest import run_sql
+from tests.conftest import TEST_URL, run_sql
 from tests.fake_r2 import FakeR2, check_signature, key
 from tests.test_sharing import (  # noqa: F401 -- client is a fixture
     NOT_FOUND,
@@ -176,6 +180,17 @@ def own_page(client, user, collection_id, doc=None):
 def soon(value, delta):
     when = dt.datetime.fromisoformat(value)
     return abs((when - dt.datetime.now(dt.timezone.utc) - delta).total_seconds()) < 30
+
+
+def sweep(store, now=None):
+    async def run():
+        engine = db.create_engine(TEST_URL, poolclass=NullPool)
+        try:
+            return await purge.sweep_shared_files(engine, store, now or dt.datetime.now(dt.timezone.utc))
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(run())
 
 
 # --- 13: save a page ----------------------------------------------------------------------
@@ -969,3 +984,89 @@ def test_storage_comes_from_the_four_settings(monkeypatch):
         monkeypatch.setenv(name, "  ")
         assert storage.from_config() is None
         monkeypatch.setenv(name, settings[name])
+
+
+# --- the hourly pass (design 6.4) --------------------------------------------------------------
+
+
+def test_the_pass_deletes_queued_keys_and_keeps_one_r2_did_not_confirm(client, r2):
+    collection_id, users, _ = party(client)
+    editor = users["editor"]
+    page_id = uuid.uuid4()
+    files = [upload(client, r2, editor, collection_id) for _ in range(3)]
+    assert save(client, editor, collection_id, page_id, photos(editor, *files)).status_code == 201
+    assert client.delete(path(collection_id, "pages", page_id), headers=auth(editor)).status_code == 204
+    keys = {key(collection_id, a) for a in files}
+    assert queued() == keys and set(r2.objects) == keys
+    refused = key(collection_id, files[0])
+    r2.refuse = {refused}
+    counts = sweep(r2.store)
+    assert counts["r2_deleted"] == 2 and counts["r2_refused"] == 1 and counts["r2_queued"] == 1
+    assert queued() == {refused} and set(r2.objects) == {refused}
+    r2.refuse = set()
+    assert sweep(r2.store)["r2_deleted"] == 1 and queued() == set() and r2.objects == {}
+    assert len(r2.calls("POST")) == 2
+
+
+def test_the_pass_queues_files_unreferenced_for_7_days_and_pending_for_24_hours(client, r2):
+    collection_id, users, _ = party(client)
+    editor = users["editor"]
+    old_mark, new_mark = add_asset(collection_id, editor, 10), add_asset(collection_id, editor, 10)
+    run_sql("UPDATE shared_assets SET unreferenced_since = now() - interval '7 days 1 minute' WHERE id = :a", a=old_mark)
+    run_sql("UPDATE shared_assets SET unreferenced_since = now() - interval '6 days 23 hours' WHERE id = :a", a=new_mark)
+    old_pending, new_pending = add_asset(collection_id, editor, 10, "pending"), add_asset(collection_id, editor, 10, "pending")
+    run_sql("UPDATE shared_assets SET created_at = now() - interval '25 hours' WHERE id = :a", a=old_pending)
+    run_sql("UPDATE shared_assets SET created_at = now() - interval '23 hours' WHERE id = :a", a=new_pending)
+    in_use = add_asset(collection_id, editor, 10)
+    run_sql("UPDATE shared_assets SET created_at = now() - interval '30 days' WHERE id = :a", a=in_use)
+    counts = sweep(None)
+    assert (counts["shared_files_unreferenced"], counts["shared_files_pending"]) == (1, 1)
+    assert counts["r2_deleted"] == 0 and counts["r2_queued"] == 2  # no storage: the queue waits
+    assert queued() == {key(collection_id, old_mark), key(collection_id, old_pending)}
+    assert [asset(a) is None for a in (old_mark, new_mark, old_pending, new_pending, in_use)] == [
+        True, False, True, False, False
+    ]
+    counts = sweep(r2.store)
+    assert counts["r2_deleted"] == 2 and queued() == set()
+
+
+def test_an_r2_outage_keeps_the_queue_and_does_not_fail_the_pass(client, r2):
+    collection_id, users, _ = party(client)
+    old = add_asset(collection_id, users["editor"], 10, "pending")
+    run_sql("UPDATE shared_assets SET created_at = now() - interval '2 days' WHERE id = :a", a=old)
+    run_sql("INSERT INTO shared_asset_deletions (r2_key) VALUES ('c/x/1'), ('c/x/2')")
+    r2.down = True
+    counts = sweep(r2.store)  # returns: nothing raised
+    assert counts["r2_failed_batches"] == 1 and counts["r2_deleted"] == 0
+    assert queued() == {"c/x/1", "c/x/2", key(collection_id, old)} and asset(old) is None
+    r2.down = False
+    assert sweep(r2.store)["r2_deleted"] == 3 and queued() == set()
+
+
+def test_the_pass_sends_1000_keys_per_delete_and_tries_each_key_once(client, r2):
+    run_sql("INSERT INTO shared_asset_deletions (r2_key) SELECT 'c/x/' || lpad(n::text, 5, '0') "
+            "FROM generate_series(1, 2500) n")
+    r2.refuse = {"c/x/00001", "c/x/02500"}
+    counts = sweep(r2.store)
+    assert counts["r2_deleted"] == 2498 and counts["r2_refused"] == 2
+    assert len(r2.calls("POST")) == 3 and queued() == {"c/x/00001", "c/x/02500"}
+
+
+def test_a_failing_purge_does_not_stop_the_file_sweep_nor_the_other_way(monkeypatch):
+    sleeps, done = [], []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 3:
+            raise asyncio.CancelledError
+
+    async def failing(*args):
+        done.append("called")
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(purge.asyncio, "sleep", fake_sleep)
+    monkeypatch.setattr(purge, "run_once", failing)
+    monkeypatch.setattr(purge, "sweep_shared_files", failing)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(purge.run_forever(None, None))
+    assert done == ["called"] * 4  # both steps, in both passes
