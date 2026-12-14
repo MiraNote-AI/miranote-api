@@ -269,7 +269,7 @@ class RateLimiter:
 JOINS_PER_HOUR = 30
 RESETS_PER_DAY = 20
 LOOKUPS_PER_MINUTE = 60
-WRITES_PER_MINUTE = 60  # page and file writes (api #175)
+WRITES_PER_MINUTE = 60  # page writes (api #175)
 
 
 class Limits:
@@ -279,7 +279,9 @@ class Limits:
         self.joins = RateLimiter(JOINS_PER_HOUR, 3600, clock)  # per user
         self.resets = RateLimiter(RESETS_PER_DAY, 86400, clock)  # per user
         self.lookups = RateLimiter(LOOKUPS_PER_MINUTE, 60, clock)  # per IP, the public preview
-        self.writes = RateLimiter(WRITES_PER_MINUTE, 60, clock)  # per user, routes 13, 15, 16, 17
+        # Per user: routes 13, 15 and 16. Not 17: file registrations are
+        # bounded by the file sizes and the quota (api #175).
+        self.writes = RateLimiter(WRITES_PER_MINUTE, 60, clock)
 
 
 def _limit(limiter: RateLimiter, key: str) -> None:

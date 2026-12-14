@@ -653,8 +653,8 @@ async def register_asset(
     when the file is already in R2 and checked. Registering a pending file
     again (the uploader only) updates it and gives a new URL. 429
     quota_exceeded when the caller's files, pending ones included, would
-    pass 1 GB."""
-    _write_limit(request, user_id)
+    pass 1 GB. Not in the write limit: a page with 20 files is one write,
+    and registrations are bounded by the file sizes and the quota."""
     content_type = body.content_type.strip().lower() if isinstance(body.content_type, str) else None
     if not isinstance(body.kind, str) or body.kind not in KINDS or content_type not in KINDS[body.kind][0]:
         raise ShareError(

@@ -900,7 +900,7 @@ def test_page_routes_are_404_for_an_unknown_collection_and_401_without_a_user(cl
 # --- limits ---------------------------------------------------------------------------------
 
 
-def test_60_writes_a_minute_per_user_then_429_with_retry_after(client, r2):
+def test_60_page_writes_a_minute_per_user_then_429_and_file_registrations_do_not_count(client, r2):
     collection_id, users, _ = party(client)
     editor = users["editor"]
     clock = Clock()
@@ -908,15 +908,17 @@ def test_60_writes_a_minute_per_user_then_429_with_retry_after(client, r2):
     page_id = own_page(client, editor, collection_id)  # 1
     presence = path(collection_id, "pages", page_id, "presence")
     for n in range(59):
-        r = register(client, editor, collection_id) if n % 2 else client.put(presence, headers=auth(editor),
-                                                                              json={"editing": False})
-        assert r.status_code in (201, 204), r.text
+        assert client.put(presence, headers=auth(editor), json={"editing": n % 2 == 0}).status_code == 204
+        assert register(client, editor, collection_id).status_code == 201  # not a write
     for _ in range(3):  # reads do not count
         assert client.get(path(collection_id, "pages", page_id), headers=auth(editor)).status_code == 200
     r = save(client, editor, collection_id, page_id, make_doc(editor, [item()]), base=1)
     assert r.status_code == 429 and reason(r) == "rate_limited" and r.headers["Retry-After"] == "60"
     assert client.delete(path(collection_id, "pages", page_id), headers=auth(editor)).status_code == 429
-    assert register(client, users["owner"], collection_id).status_code == 201  # per user
+    assert client.put(presence, headers=auth(editor), json={"editing": False}).status_code == 429
+    assert register(client, editor, collection_id).status_code == 201  # still: registrations are not limited
+    owner_page = own_page(client, users["owner"], collection_id)  # per user
+    assert client.delete(path(collection_id, "pages", owner_page), headers=auth(users["owner"])).status_code == 204
     clock.now += 60
     assert save(client, editor, collection_id, page_id, make_doc(editor, [item()]), base=1).status_code == 200
 

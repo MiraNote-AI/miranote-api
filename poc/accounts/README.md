@@ -501,7 +501,7 @@ purge step.
 | 14 | `GET /shared/collections/{id}/pages/{page_id}` | member | | the page: `{"id", "seq", "deleted": false, "mode", "author_id", "version", "doc", "snapshot_asset_id", "snapshot_stale", "title", "memory_date", "created_at", "updated_at", "updated_by"}` |
 | 15 | `DELETE /shared/collections/{id}/pages/{page_id}` | author / creator, owner | | 204; the page's files are queued; 429 |
 | 16 | `PUT /shared/collections/{id}/pages/{page_id}/presence` | member | `{"editing"}` | 204; 429 |
-| 17 | `POST /shared/collections/{id}/assets` | owner, editor | `{"asset_id", "page_id", "kind", "content_type", "byte_size", "sha256"}` | 201 `{"upload": {"url", "method": "PUT", "headers", "expires_at"}}` / 200 `{"ready": true}`; 409 `asset_conflict`; 413 `too_large`; 422 `unsupported_type`; 429 `quota_exceeded` + `used`, `limit`; 429 `rate_limited`; 503 |
+| 17 | `POST /shared/collections/{id}/assets` | owner, editor | `{"asset_id", "page_id", "kind", "content_type", "byte_size", "sha256"}` | 201 `{"upload": {"url", "method": "PUT", "headers", "expires_at"}}` / 200 `{"ready": true}`; 409 `asset_conflict`; 413 `too_large`; 422 `unsupported_type`; 429 `quota_exceeded` + `used`, `limit`; 503 |
 | 18 | `POST /shared/collections/{id}/assets/urls` | member | `{"asset_ids"}` (at most 100) | `{"urls": {"<asset_id>": "<url>"}, "expires_at"}`; 503 |
 
 A collection is `{"id", "title", "owner_id", "seq", "created_at",
@@ -566,9 +566,10 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   10 members, 409 `collection_full`; 1,000 pages, 409 `page_limit`.
   Rate limits, 429 `rate_limited` with `Retry-After` (seconds): 30 joins
   an hour and 20 link resets a day per user, 60 previews a minute per IP,
-  60 writes a minute per user (routes 13, 15, 16 and 17 together). Rate
-  limits live in each process's memory, so each machine counts its own
-  (A5).
+  60 writes a minute per user (routes 13, 15 and 16 together; file
+  registrations are not counted, since the per-file sizes and the quota
+  bound them, so a page with 20 files is one write). Rate limits live in
+  each process's memory, so each machine counts its own (A5).
 - **Pages** (routes 13-16). The doc is the app's `Memory` JSON with
   `format` 1 and an `authors` map (design 4.2), stored as given; the
   layout is not looked at. A save runs in one transaction under the
