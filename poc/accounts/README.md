@@ -13,8 +13,9 @@ off unless `TASTE_EVENTS_ENABLED=1`. Collaboration v0 (api #173): the
 `shared_*` tables of the [collaboration design](https://github.com/MiraNote-AI/.github/issues/40#issuecomment-7521404752)
 (MiraNote-AI/.github#40), section 4.1, in migration `0006` and
 `sharing_models.py`. api #174: the profile, collection, member, invite link
-and join routes under `/shared/*` (`sharing.py`, Sharing API below); pages,
-files and sync come with api #175 and #176.
+and join routes under `/shared/*` (`sharing.py`, Sharing API below). api
+#175: shared pages and their files in R2 (`sharing_pages.py`, `storage.py`),
+and the hourly sweep of unused files (`purge.py`). Sync comes with api #176.
 
 Stack: FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 17.
 Only standard Postgres, written for a transaction-mode pooler (no statement
@@ -69,6 +70,15 @@ python3 -c "import secrets; print(secrets.token_urlsafe(32))"
 
 Links are rebuilt from it, never stored, so changing it kills every link
 at once (the emergency switch, Sharing API below).
+
+`R2_ENDPOINT`, `R2_BUCKET`, `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`
+(api #175) are the R2 bucket of shared files: its S3 endpoint for the `us`
+jurisdiction, `https://<account_id>.us.r2.cloudflarestorage.com` (api
+#180), the bucket (`miranote-shared`; `miranote-shared-dev` for
+development) and a token scoped to that bucket (Object Read & Write).
+Optional: without all four the service starts, logs `shared file storage
+not configured`, and the file routes answer 503 `storage_unavailable`
+(Sharing API, Files).
 
 ## Sign-in API
 
@@ -179,13 +189,18 @@ The four `shared_*` rows are sharing as designed (collaboration design 9.1
 and 9.4). The tables (api #173) and the collection, member and link routes
 (api #174) exist. The foreign keys already take a deleted account's
 profile, memberships, blocks and presence, and null its id on links and
-reports. Not built yet: the page and file routes (api #175), the sharing
-purge (api #177: it deletes the account's pages and files and passes its
-collections on) and the 30-day prune of `shared_changes`. Until #177 lands,
-an account that owns a collection or wrote a shared page or file cannot be
-purged: the hourly pass that tries fails as a whole, and signing in again
-with its Apple ID fails (`tests/test_delete.py`). Since api #174 a user can
-create such a collection (`PUT /shared/collections/{id}`), so these routes
+reports. The page and file routes and the R2 deletes (api #175) exist
+too: a deleted page or collection has its files' keys queued at once, and
+the hourly pass deletes them in R2, together with files no page has used
+for 7 days and uploads never saved in a page after 24 hours (Sharing API,
+Files). Not built yet: the sharing purge (api #177: it deletes the
+account's pages and files and passes its collections on) and the 30-day
+prune of `shared_changes`. Until #177 lands, an account that owns a
+collection or wrote a shared page or file cannot be purged: the purge and
+retention step of the hourly pass fails as a whole (the shared-file sweep
+still runs), and signing in again with its Apple ID fails
+(`tests/test_delete.py`). Since api #174 a user can create such a
+collection, and since api #175 write such pages and files, so these routes
 must not reach a live service before #177's purge step (Sharing API below).
 The policy can state these rows only once those run.
 
@@ -457,14 +472,17 @@ with those ids.
 Shared collections (collaboration v0, api #174): `sharing.py`, design
 sections 1.1-1.3, 3, 6.2 routes 1-4 and 6-12, 6.3 and 6.5 of the
 [collaboration design](https://github.com/MiraNote-AI/.github/issues/40#issuecomment-7521404752).
-Pages and files (api #175), sync (#176) and the content rules of leave,
-remove and account deletion (#177) come later.
+Pages and files (api #175): `sharing_pages.py` and `storage.py`, design 2,
+4.1-4.3, 6.2 routes 13-18, 6.3-6.5. Sync (#176) and the content rules of
+leave, remove and account deletion (#177) come later.
 
-**Order (from the review of #173).** `shared_collections.owner_id` has no
-cascade, so until #177's purge step runs, an account that owns a
-collection cannot be deleted, and it stops the whole hourly purge pass
-(Data retention above). This can merge to dev, but must not be deployed to
-a live accounts service before #177's purge step.
+**Order (from the review of #173).** `shared_collections.owner_id`,
+`shared_pages.author_id` and `shared_assets.uploader_id` have no cascade,
+so until #177's purge step runs, an account that owns a collection or
+wrote a shared page or file cannot be deleted, and it stops the purge and
+retention step of every hourly pass (Data retention above). This can merge
+to dev, but must not be deployed to a live accounts service before #177's
+purge step.
 
 | # | route | auth | body | answer |
 |---|---|---|---|---|
@@ -479,14 +497,21 @@ a live accounts service before #177's purge step.
 | 10 | `DELETE /shared/collections/{id}/links/{link_id}` | owner | | 204, also when already revoked |
 | 11 | `GET /shared/links/{token}` | public, optional | | `{"collection": {"title", "owner_name", "member_count", "page_count", "cover_url"}, "role", "expires_at", "member"}`; 404; 410; 429 |
 | 12 | `POST /shared/links/{token}/join` | user | `{"display_name"?}` | `{"collection_id", "role"}`; 403 `cannot_join`; 409 `collection_full`, `collection_limit`, `profile_required`; 410; 429 |
+| 13 | `PUT /shared/collections/{id}/pages/{page_id}` | owner, editor | `{"base_version", "mode", "doc", "snapshot_asset_id", "snapshot_stale"?}` | 201 (created) / 200: `{"version", "seq"}`; 409 `version_conflict` + `current_version`, `mode_mismatch`, `page_limit`; 413 `doc_too_large`; 422 `invalid_doc`, `asset_missing`, `author_mismatch`; 503 `storage_unavailable`; 429 |
+| 14 | `GET /shared/collections/{id}/pages/{page_id}` | member | | the page: `{"id", "seq", "deleted": false, "mode", "author_id", "version", "doc", "snapshot_asset_id", "snapshot_stale", "title", "memory_date", "created_at", "updated_at", "updated_by"}` |
+| 15 | `DELETE /shared/collections/{id}/pages/{page_id}` | author / creator, owner | | 204; the page's files are queued; 429 |
+| 16 | `PUT /shared/collections/{id}/pages/{page_id}/presence` | member | `{"editing"}` | 204; 429 |
+| 17 | `POST /shared/collections/{id}/assets` | owner, editor | `{"asset_id", "page_id", "kind", "content_type", "byte_size", "sha256"}` | 201 `{"upload": {"url", "method": "PUT", "headers", "expires_at"}}` / 200 `{"ready": true}`; 409 `asset_conflict`; 413 `too_large`; 422 `unsupported_type`; 429 `quota_exceeded` + `used`, `limit`; 429 `rate_limited`; 503 |
+| 18 | `POST /shared/collections/{id}/assets/urls` | member | `{"asset_ids"}` (at most 100) | `{"urls": {"<asset_id>": "<url>"}, "expires_at"}`; 503 |
 
 A collection is `{"id", "title", "owner_id", "seq", "created_at",
 "updated_at"}`; a member is `{"user_id", "role", "display_name",
 "joined_at"}`.
 
-- **Errors** are `{"reason", "detail"}`. 404 `not_found` for an id the
-  caller cannot see (an unknown collection, or a member or link not in
-  it). 403 `not_member` when the caller is not, or no longer, in the
+- **Errors** are `{"reason", "detail"}`, with any extra field flat beside
+  them (`current_version`; `used` and `limit`). 404 `not_found` for an id
+  the caller cannot see (an unknown collection, or a member, link or page
+  not in it). 403 `not_member` when the caller is not, or no longer, in the
   collection. 403 `forbidden_role` when their role does not allow it. A
   body or id that does not parse is 422 `invalid_request`. 401 comes from
   `current_user`, as on every accounts route.
@@ -518,14 +543,17 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   `/shared/links/{token}`.
 - **The preview** (route 11) needs no token; with a valid one, `member`
   says whether the caller is in the collection (an invalid one counts as
-  none). `cover_url` is always `null` until api #175 brings R2.
+  none). `cover_url` is a 1 h GET URL of the snapshot of the cover page
+  (`cover_page_id`), or of the newest page that has a snapshot when no
+  cover is set; `null` without one, or without storage.
 - **Deleting a collection** queues `c/<collection_id>/<asset_id>` of each
   of its files in `shared_asset_deletions`, in the same transaction, then
-  deletes it with its members, links, pages, files and changes. The R2
-  deletes run in the hourly pass of api #175; nothing here calls R2.
+  deletes it with its members, links, pages, files and changes. The hourly
+  pass deletes the objects in R2 (Files below).
 - **Change feed.** Every collection create, rename and ownership transfer
-  writes a `collection` change, and every membership change a `member`
-  change (`ref_id` = the member's user id), into `shared_changes`. Each
+  writes a `collection` change, every membership change a `member` change
+  (`ref_id` = the member's user id), and every page save or delete a
+  `page` change (`ref_id` = the page id), into `shared_changes`. Each
   takes the next `seq` with `UPDATE shared_collections SET seq = seq + 1`
   in the same transaction (design 4.1). A request that changes nothing
   writes nothing. Links are not in the feed.
@@ -535,10 +563,83 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   after the other (`tests/test_sharing.py`, "concurrency").
 - **Limits** (design 6.5). Counted in the database: 50 owned and 100
   joined (editor or viewer) collections per user, 409 `collection_limit`;
-  10 members, 409 `collection_full`. Rate limits, 429 `rate_limited` with
-  `Retry-After` (seconds): 30 joins an hour and 20 link resets a day per
-  user, 60 previews a minute per IP. Rate limits live in each process's
-  memory, so each machine counts its own (A5).
+  10 members, 409 `collection_full`; 1,000 pages, 409 `page_limit`.
+  Rate limits, 429 `rate_limited` with `Retry-After` (seconds): 30 joins
+  an hour and 20 link resets a day per user, 60 previews a minute per IP,
+  60 writes a minute per user (routes 13, 15, 16 and 17 together). Rate
+  limits live in each process's memory, so each machine counts its own
+  (A5).
+- **Pages** (routes 13-16). The doc is the app's `Memory` JSON with
+  `format` 1 and an `authors` map (design 4.2), stored as given; the
+  layout is not looked at. A save runs in one transaction under the
+  collection's lock:
+  - `base_version` 0 creates the page; otherwise it must equal the
+    page's version, or 409 `version_conflict` with `current_version`.
+    A save with `base_version` > 0 of a page that is not there is 404 (it
+    was deleted). A page keeps its `mode` (409 `mode_mismatch`).
+  - An `own` page is saved only by its author, a page made `together` by
+    any owner or editor; a viewer, even the author, cannot (403
+    `forbidden_role`).
+  - The doc: at most 256,000 bytes as compact UTF-8 JSON (413
+    `doc_too_large`; the request itself at most 1,000,000) and 200
+    elements; `format` 1; no `isDraft`, `hasBeenSaved` or `savedAt`;
+    `memory.title` a string and `memory.memoryDate` an ISO 8601 time with
+    a zone; element ids unique uuids; item kinds `text`, `image`,
+    `sticker`, `sound`; file names `<asset_id>.<ext>` or empty; no NUL
+    and no NaN (422 `invalid_doc`). Uuids are read in either case.
+  - `authors` names every element and no other. On an `own` page each is
+    the page's author; on a page made together, an element the stored
+    version has keeps its author there and a new one is the saver's (422
+    `author_mismatch`).
+  - Every file the doc and `snapshot_asset_id` name must be a file of
+    this collection that no other page uses, and the snapshot a
+    `snapshot` file (422 `asset_missing`). One still pending is HEADed in
+    R2 and must have its registered size; it is then ready and the
+    page's. The page's files it no longer names get `unreferenced_since`,
+    and the mark is cleared on ones named again.
+  - `title` and `memory_date` are copied from `memory.title` and
+    `memory.memoryDate`; `version` + 1; one `page` change.
+
+  Delete is the author's (an `own` page) or the creator's (together),
+  while they are an owner or editor, or the owner's for any page: it
+  queues the keys of the page's files and deletes their rows. Presence
+  `{"editing": true}` (anyone who may edit the page) holds the caller's
+  row 45 s; `false` deletes it.
+- **Files** (routes 17-18, `storage.py`). The phone registers each file,
+  then PUTs it straight to R2 with the URL, sending exactly the returned
+  headers; the service never carries file bytes.
+  - Kinds and types: `photo`, `sticker`, `backdrop` as `image/jpeg` or
+    `image/png` (8 MB), `audio` as `audio/mp4` (20 MB), `snapshot` as
+    `image/jpeg` (12 MB); otherwise 422 `unsupported_type` or 413
+    `too_large`. Sizes are decimal: MB = 1,000,000 bytes.
+  - Quota: 1 GB (1,000,000,000 bytes) per uploader across collections,
+    pending files counted: 429 `quota_exceeded` with `used` and `limit`,
+    no `Retry-After`.
+  - The PUT URL lasts 15 minutes and signs the content type and length.
+    A file already ready answers 200 `{"ready": true}`; registering a
+    pending one again (its uploader) gives a new URL and a new 24 hours.
+    An id used in another collection, or pending for another uploader, is
+    409 `asset_conflict`.
+  - Route 18 signs 1 h GET URLs for ready files of the collection; other
+    ids are left out. Signing is local: neither route calls R2.
+  - The object key is `c/<collection_id>/<asset_id>`. A file belongs to
+    the page it was registered for, or to the first page that saves it.
+  - Without the four `R2_*` settings, routes 17 and 18, and a save that
+    must HEAD a pending file, answer 503 `storage_unavailable`; so does a
+    save when R2 does not answer. Everything else runs.
+  - `boto3` 1.42.97, the last release for Python 3.9: presigning is local
+    and the two network calls (HEAD, DeleteObjects) run in a thread.
+- **The hourly sweep** (`purge.py`, design 6.4), after the purge and
+  retention: files unreferenced for 7 days and registrations pending for
+  24 hours have their keys queued and their rows deleted. Then the queue
+  goes to R2 by `DeleteObjects`, 1,000 keys at a time, each key once per
+  pass; a key leaves the queue only when R2 confirms it. When R2 fails or
+  is not configured, the queue waits for the next pass and nothing else
+  fails. A batch's queue rows stay locked until R2 answers, so a new
+  registration of one of those files (which takes its key out of the
+  queue) waits, and its upload is not deleted. An object PUT after its
+  collection or page was deleted has no row: the bucket's lifecycle rule
+  (api #180) is the backstop.
 - **Client IP** (`sharing.client_ip`). The preview's per-IP limit counts
   `CF-Connecting-IP` when the connection comes from loopback (127.0.0.1
   or ::1) and the header holds one address. The beta's cloudflared runs
@@ -606,8 +707,9 @@ On the Mac that runs the beta services (any user; paths below are relative
 to the repo checkout):
 
 1. Pull, then do Setup above and `alembic upgrade head`. Since api #174,
-   `.env` needs `SHARE_LINK_KEY`, and the `/shared/*` routes must not go
-   live before api #177's purge step (Sharing API above).
+   `.env` needs `SHARE_LINK_KEY`; since api #175 the four `R2_*`
+   settings for shared files (optional). The `/shared/*` routes must not
+   go live before api #177's purge step (Sharing API above).
 2. Start it: `poc/accounts/run.sh` (or under launchd, see
    `scripts/launchd/README.md`; it is not in `start_backends.sh` yet).
 3. In the beta tunnel's cloudflared config (the file the tunnel service
@@ -680,4 +782,8 @@ The App Store is faked the same way (`tests/fake_appstore.py`): a locally
 made root CA, intermediate and leaf with Apple's OIDs sign the JWS, and the
 tests trust that root by patching the committed root and its pin in
 `config.py` (`FakeAppStore.trust`), with `APPSTORE_ONLINE_CHECKS=0` (no
-OCSP), so Apple's real verifier runs offline.
+OCSP), so Apple's real verifier runs offline. R2 is faked at the HTTP level
+(`tests/fake_r2.py`): a botocore `before-send` hook answers HeadObject and
+DeleteObjects with S3's codes and XML at an `.invalid` endpoint, and
+presigned URLs are checked with an independent SigV4 computation. The
+tests remove any `R2_*` setting from the environment first.
