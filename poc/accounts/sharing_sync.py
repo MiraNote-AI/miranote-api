@@ -9,7 +9,7 @@ in the shapes the phone reads (ios #324 and #325, the comments on api #176).
 For each collection where the caller is owner, editor or viewer:
 
     {"id", "title", "owner_id", "cover_page_id", "role", "seq",
-     "members": [{"user_id", "display_name", "role"}] | null,
+     "members": [{"user_id", "display_name", "role", "joined_at"}] | null,
      "pages": [page | {"id", "seq", "deleted": true}],
      "has_more", "resync", "page_ids": [...] | null,
      "editing": [{"page_id", "user_id", "until"}]}
@@ -24,7 +24,8 @@ For each collection where the caller is owner, editor or viewer:
   that fit (maybe none, and then `seq` is the cursor it was sent).
 - `members` is the full list (owner, editor, viewer) when a `member`
   change is after the cursor, on a cursor of 0 (or none) and on a resync;
-  otherwise null. A display-name change writes a `member` change in each
+  otherwise null; `joined_at` is in server_time's form. A display-name
+  change writes a `member` change in each
   of the user's collections (sharing.put_profile), so a rename comes
   through here.
 - `resync` with `page_ids`: some change after the cursor was pruned
@@ -135,12 +136,15 @@ async def _member_changed(conn: AsyncConnection, collection_id: uuid.UUID, curso
 
 async def _members(conn: AsyncConnection, collection_id: uuid.UUID) -> List[Dict[str, Any]]:
     rows = await conn.execute(
-        select(members.c.user_id, profiles.c.display_name, members.c.role)
+        select(members.c.user_id, profiles.c.display_name, members.c.role, members.c.joined_at)
         .select_from(members.outerjoin(profiles, profiles.c.user_id == members.c.user_id))
         .where(members.c.collection_id == collection_id, members.c.role.in_(ACTIVE_ROLES))
         .order_by(members.c.joined_at, members.c.user_id)
     )
-    return [{"user_id": str(r.user_id), "display_name": r.display_name, "role": r.role} for r in rows]
+    return [
+        {"user_id": str(r.user_id), "display_name": r.display_name, "role": r.role, "joined_at": _time(r.joined_at)}
+        for r in rows
+    ]
 
 
 async def _pages(conn: AsyncConnection, collection_id: uuid.UUID, cursor: int, live_only: bool) -> List[Any]:

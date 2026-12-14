@@ -608,7 +608,8 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   - `pages`: each page written or deleted after the cursor, once, in `seq`
     order, at most 200: a page as route 14 answers it, with the `seq` of the
     change that last wrote it, or `{"id", "seq", "deleted": true}`.
-  - `members` (owner, editor, viewer; `removed` rows are not listed) when a
+  - `members`, each `{"user_id", "display_name", "role", "joined_at"}`
+    (owner, editor, viewer; `removed` rows are not listed), when a
     `member` change is after the cursor, on cursor 0 and on a resync;
     otherwise `null`.
   - A collection the phone sends no cursor for (just joined) is answered
@@ -634,7 +635,7 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   `removed` and `deleted`, not for `left` (design 5.3).
   `blocked_user_ids` are the users the caller blocked; their pages still
   come (design 11). `server_time` is UTC with milliseconds, like
-  `editing.until`. Cursor keys are uuids in either case, values 0 to
+  `editing.until` and `members.joined_at`. Cursor keys are uuids in either case, values 0 to
   2^63 - 1, at most 500 keys (else 422 `invalid_request`). The answer is
   read in one `REPEATABLE READ, READ ONLY` transaction, so a page and its
   `seq` agree.

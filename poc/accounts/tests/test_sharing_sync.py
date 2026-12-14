@@ -63,6 +63,11 @@ def sync(client, user, cursors=None):
     return r.json()
 
 
+def people(members):
+    """A member list without joined_at (its own test checks it)."""
+    return [{k: v for k, v in m.items() if k != "joined_at"} for m in members]
+
+
 def one(answer, collection_id):
     found = [c for c in answer["collections"] if c["id"] == str(collection_id)]
     assert len(found) == 1, answer
@@ -199,6 +204,8 @@ def check_answer(answer, cursors, page_limit=200):
             assert not any(p["deleted"] for p in c["pages"])  # page_ids says what is gone
         if c["members"] is not None:
             assert all(m["role"] in ACTIVE for m in c["members"])
+            assert all(SERVER_TIME.fullmatch(m["joined_at"]) for m in c["members"])
+            assert all(set(m) == {"user_id", "display_name", "role", "joined_at"} for m in c["members"])
         assert c["role"] in ACTIVE
 
 
@@ -299,7 +306,7 @@ def test_a_new_member_gets_the_whole_collection(client):
     }
     assert (c["title"], c["owner_id"], c["cover_page_id"], c["role"]) == ("Lisbon, May", str(ann), None, "editor")
     assert c["seq"] == seq_of(collection_id) == 5  # create (2), two pages, the join
-    assert c["members"] == [
+    assert people(c["members"]) == [
         {"user_id": str(ann), "display_name": "Ann", "role": "owner"},
         {"user_id": str(sam), "display_name": "Sam", "role": "editor"},
     ]
@@ -363,7 +370,7 @@ def test_members_come_only_after_a_member_change(client):
     r = client.patch(path(collection_id, "members", lee), headers=auth(ann), json={"role": "editor"})
     assert r.status_code == 200
     c = one(sync(client, ann, {collection_id: cursor}), collection_id)
-    assert c["members"] == [
+    assert people(c["members"]) == [
         {"user_id": str(ann), "display_name": "Ann", "role": "owner"},
         {"user_id": str(sam), "display_name": "Sam", "role": "editor"},
         {"user_id": str(lee), "display_name": "Lee", "role": "editor"},
@@ -418,6 +425,25 @@ def test_a_first_display_name_is_a_change_too(client):
     set_name(client, ann, "Ann")
     c = one(sync(client, sam, {collection_id: cursor}), collection_id)
     assert [m["display_name"] for m in c["members"]] == ["Ann", "Sam"]
+
+
+def test_members_carry_joined_at(client):
+    """The members sheet shows 'Joined Dec 9' (ios #319): each member's
+    joined_at, in server_time's form, as route 6 answers it."""
+    ann, sam = named(client, "Ann"), named(client, "Sam")
+    collection_id = create(client, ann)
+    join_as(client, sam, collection_id)
+    run_sql("UPDATE shared_members SET joined_at = '2026-12-09 08:30:00.123456+00' WHERE user_id = :u", u=ann)
+    run_sql("UPDATE shared_members SET joined_at = '2026-12-10 17:05:09+02' WHERE user_id = :u", u=sam)
+    c = one(sync(client, sam), collection_id)
+    assert [(m["user_id"], m["joined_at"]) for m in c["members"]] == [
+        (str(ann), "2026-12-09T08:30:00.123Z"),
+        (str(sam), "2026-12-10T15:05:09.000Z"),  # UTC
+    ]
+    # The same instant route 6 answers for that member.
+    r = client.patch(path(collection_id, "members", sam), headers=auth(ann), json={"role": "viewer"})
+    joined = dt.datetime.fromisoformat(r.json()["joined_at"])
+    assert joined == dt.datetime(2026, 12, 10, 15, 5, 9, tzinfo=dt.timezone.utc)
 
 
 # --- removed -----------------------------------------------------------------------------
@@ -651,7 +677,7 @@ def test_a_leave_reaches_the_other_members_phones(client):
     changed = [p for p in c["pages"] if not p["deleted"]]
     assert [(p["id"], p["version"]) for p in changed] == [(str(together), 3)]  # his element gone
     assert [i["id"] for i in changed[0]["doc"]["memory"]["items"]] == [up(mine)]
-    assert c["members"] == [{"user_id": str(ann), "display_name": "Ann", "role": "owner"}]
+    assert people(c["members"]) == [{"user_id": str(ann), "display_name": "Ann", "role": "owner"}]
     phone.pull()
     assert phone.state() == truth(ann)
     assert set(phone.collections[str(collection_id)]["pages"]) == {str(hers), str(together)}
@@ -683,7 +709,7 @@ def test_an_owners_account_purge_reaches_the_phones(client):
     assert (c["owner_id"], c["role"], c["resync"]) == (str(sam), "owner", False)
     assert sorted(p["id"] for p in c["pages"]) == sorted(map(str, hers))
     assert all(p["deleted"] for p in c["pages"])
-    assert c["members"] == [
+    assert people(c["members"]) == [
         {"user_id": str(sam), "display_name": "Sam", "role": "owner"},
         {"user_id": str(lee), "display_name": "Lee", "role": "viewer"},
     ]
