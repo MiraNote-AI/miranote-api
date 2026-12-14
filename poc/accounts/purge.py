@@ -26,14 +26,18 @@ number of times, in any order, on any number of hosts.
   call), and a key leaves the queue only once R2 confirms it. Without
   storage, or when R2 fails, the queue waits for the next pass; nothing
   else fails.
-- The sync feed (api #176), last, in its own transaction:
-  shared_changes rows older than 30 days, except the last change of each
-  page that still exists, and shared_presence rows whose `until` has
-  passed.
+- The sync feed (api #176), in its own transaction: shared_changes rows
+  older than 30 days, except the last change of each page that still
+  exists, and shared_presence rows whose `until` has passed.
+- Reports (api #178), last: those whose post to the moderation webhook
+  failed are posted again (sharing_webhook.post_unposted). Reports
+  themselves are kept a year from when they were made, open or closed
+  (the retention step).
 
-The hourly pass (run_forever) runs these as four steps -- the purge, the
-retention deletes, the file sweep, the feed prune -- and a failure of one
-is logged and does not stop the others. purge.py as a CLI runs all four.
+The hourly pass (run_forever) runs these as five steps -- the purge, the
+retention deletes, the file sweep, the feed prune, the report posts -- and
+a failure of one is logged and does not stop the others. purge.py as a
+CLI runs all five.
 
     .venv/bin/python purge.py      one run now, prints the counts
 """
@@ -53,9 +57,10 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 import config
 import db
 import sharing_purge
+import sharing_webhook
 import storage
 from models import AiUsage, AppAttestKey, AppStoreNotification, Session, Subscription, TasteEvent, User
-from sharing_models import SharedAssetDeletion
+from sharing_models import SharedAssetDeletion, SharedReport
 
 log = logging.getLogger("accounts.purge")
 
@@ -84,6 +89,7 @@ def _retention(now: dt.datetime) -> Dict[str, Any]:
     ai_usage = AiUsage.__table__
     attest = AppAttestKey.__table__
     taste_events = TasteEvent.__table__
+    reports = SharedReport.__table__
     # Postgres's greatest() skips a null grace period.
     chain_end = func.greatest(subscriptions.c.expires_at, subscriptions.c.grace_period_expires_at)
     return {
@@ -98,6 +104,9 @@ def _retention(now: dt.datetime) -> Dict[str, Any]:
         "ai_usage": delete(ai_usage).where(_older_than(ai_usage.c.created_at, now, "13 months")),
         "app_attest_keys": delete(attest).where(_older_than(attest.c.last_used_at, now, "90 days")),
         "taste_events": delete(taste_events).where(_older_than(taste_events.c.occurred_at, now, "18 months")),
+        # Safety review and legal holds (collaboration design 9.4): a year
+        # from the report, open or closed (api #178).
+        "shared_reports": delete(reports).where(_older_than(reports.c.created_at, now, "1 year")),
     }
 
 
@@ -309,12 +318,17 @@ async def prune_shared_feed(engine: AsyncEngine, now: dt.datetime) -> Dict[str, 
     return counts
 
 
-async def run_forever(engine: AsyncEngine, store: Optional[storage.Storage] = None) -> None:
+async def run_forever(
+    engine: AsyncEngine,
+    store: Optional[storage.Storage] = None,
+    webhook: Optional[sharing_webhook.ReportWebhook] = None,
+) -> None:
     """main.py runs this for the service's lifetime: FIRST_PURGE_DELAY
-    after start, then every PURGE_INTERVAL. Each pass runs four steps, each
+    after start, then every PURGE_INTERVAL. Each pass runs five steps, each
     on its own: the purge (one transaction per account), the retention
-    deletes, the shared-file sweep, then the feed prune. A failure of one
-    is logged, does not stop the others, and is retried at the next pass."""
+    deletes, the shared-file sweep, the feed prune, then the report posts
+    that failed (api #178). A failure of one is logged, does not stop the
+    others, and is retried at the next pass."""
     delay = FIRST_PURGE_DELAY
     while True:
         await asyncio.sleep(delay.total_seconds())
@@ -336,17 +350,25 @@ async def run_forever(engine: AsyncEngine, store: Optional[storage.Storage] = No
             await prune_shared_feed(engine, now)
         except Exception as exc:  # noqa: BLE001 -- the next run retries
             log.warning("shared feed prune failed", extra={"error": type(exc).__name__})
+        try:
+            await sharing_webhook.post_unposted(engine, webhook)
+        except Exception as exc:  # noqa: BLE001 -- the next run retries
+            log.warning("shared report posts failed", extra={"error": type(exc).__name__})
 
 
 async def _main() -> int:
     engine = db.create_engine(config.database_url())
+    webhook = sharing_webhook.from_config()
     try:
         now = dt.datetime.now(dt.timezone.utc)
         counts = await run_once(engine, now)
         swept = await sweep_shared_files(engine, storage.from_config(), now)
         pruned = await prune_shared_feed(engine, now)
+        posted = await sharing_webhook.post_unposted(engine, webhook)
     finally:
         await engine.dispose()
+        if webhook is not None:
+            await webhook.aclose()
     for table, count in counts.items():
         if table == "users_failed" or table in sharing_purge.COUNTS:
             print("{}: {}".format(table, count))
@@ -356,6 +378,8 @@ async def _main() -> int:
         print("{}: {}".format(step, count))
     for table, count in pruned.items():
         print("{}: {} row(s) pruned".format(table, count))
+    for step, count in posted.items():
+        print("{}: {}".format(step, count))
     return 0
 
 

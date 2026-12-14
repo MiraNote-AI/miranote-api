@@ -1,0 +1,664 @@
+"""Reports, blocks, suspension and the moderation tools (collaboration v0,
+api #178; design 11, 6.2 routes 19-20, 9.4, decision Q15), against a real
+Postgres. The moderation webhook is a fake Discord behind
+httpx.MockTransport and R2 is tests/fake_r2.py, so nothing leaves the
+process.
+
+sharing_safety, sharing_webhook and sharing_admin are imported only inside
+the tests and fixtures that call them, so on a branch without them each
+test fails on its own."""
+
+from __future__ import annotations
+
+import asyncio
+import datetime as dt
+import io
+import json
+import logging
+import os
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import text
+from sqlalchemy.pool import NullPool
+
+import db
+import main
+import purge
+from tests import fake_r2
+from tests.conftest import TEST_URL, run_sql
+from tests.test_delete import run_purge
+from tests.test_sharing import (  # noqa: F401 -- client is a fixture
+    NOT_FOUND,
+    Clock,
+    add_link_row,
+    add_named_user,
+    add_row,
+    auth,
+    client,
+    create,
+    feed,
+    flip,
+    join,
+    party,
+    path,
+    preview,
+    race,
+    reason,
+    roles,
+    token_for,
+)
+from tests.test_sharing_pages import (  # noqa: F401 -- r2 is a fixture
+    SHA,
+    item,
+    make_doc,
+    own_page,
+    page_row,
+    queued,
+    r2,
+    save,
+    upload,
+)
+from tests.test_usage import new_user
+
+WEBHOOK_URL = "https://discord.invalid/api/webhooks/1234567890/test-webhook-token-xyzzy"
+WEBHOOK_TOKEN = "test-webhook-token-xyzzy"
+SUSPENDED = {"reason": "suspended", "detail": "Your sharing is suspended."}
+POC_DIR = Path(__file__).resolve().parent.parent
+
+
+# --- the fake Discord ----------------------------------------------------------------------
+
+
+class FakeDiscord:
+    """A Discord webhook: records each request, and how many reports were
+    committed when it came (the post must follow the commit). Answers 204,
+    or the next of `answers` (a status code or an exception to raise)."""
+
+    def __init__(self):
+        self.requests = []
+        self.committed_at_post = []
+        self.answers = []
+
+    async def __call__(self, request):
+        self.requests.append(request)
+        engine = db.create_engine(TEST_URL, poolclass=NullPool)
+        try:
+            async with engine.connect() as conn:
+                self.committed_at_post.append(
+                    (await conn.execute(text("SELECT count(*) FROM shared_reports"))).scalar_one()
+                )
+        finally:
+            await engine.dispose()
+        answer = self.answers.pop(0) if self.answers else 204
+        if isinstance(answer, Exception):
+            raise answer
+        return httpx.Response(answer)
+
+    def bodies(self):
+        return [json.loads(r.content) for r in self.requests]
+
+
+def webhook_for(fake):
+    import sharing_webhook
+
+    return sharing_webhook.ReportWebhook(WEBHOOK_URL, httpx.MockTransport(fake))
+
+
+@pytest.fixture
+def discord(client):
+    """The app's moderation webhook, pointed at a FakeDiscord."""
+    fake = FakeDiscord()
+    try:
+        main.app.state.report_webhook = webhook_for(fake)
+    except ImportError:  # a branch without it: the tests fail on their own
+        pass
+    return fake
+
+
+@pytest.fixture
+def records():
+    """Every log record of the service's loggers."""
+    got = []
+
+    class Keep(logging.Handler):
+        def emit(self, record):
+            got.append(record)
+
+    keep = Keep()
+    logger = logging.getLogger("accounts")
+    logger.addHandler(keep)
+    try:
+        yield got
+    finally:
+        logger.removeHandler(keep)
+
+
+def logged(records):
+    formatter = main.JsonFormatter()
+    return [json.loads(formatter.format(r)) for r in records]
+
+
+def with_engine(fn):
+    async def run():
+        engine = db.create_engine(TEST_URL, poolclass=NullPool)
+        try:
+            return await fn(engine)
+        finally:
+            await engine.dispose()
+
+    return asyncio.run(run())
+
+
+def post_unposted(webhook):
+    import sharing_webhook
+
+    return with_engine(lambda engine: sharing_webhook.post_unposted(engine, webhook))
+
+
+# --- set-up -------------------------------------------------------------------------------
+
+
+def report(client, user, collection_id, reason="spam", **extra):
+    body = {"collection_id": str(collection_id), "reason": reason}
+    body.update({k: str(v) if isinstance(v, uuid.UUID) else v for k, v in extra.items()})
+    # json.dumps escapes non-ASCII, so a lone surrogate travels escaped (httpx
+    # cannot encode one).
+    headers = dict(auth(user), **{"Content-Type": "application/json"})
+    return client.post("/shared/reports", headers=headers, content=json.dumps(body))
+
+
+def report_rows():
+    return [
+        tuple(row)
+        for row in run_sql(
+            "SELECT id, reporter_id, collection_id, page_id, reported_user_id, reason, note, status, "
+            "posted_at IS NOT NULL FROM shared_reports ORDER BY created_at, id"
+        )
+    ]
+
+
+def blocks():
+    return sorted(tuple(r) for r in run_sql("SELECT blocker_id, blocked_id FROM shared_blocks"))
+
+
+def suspend(user):
+    run_sql("UPDATE shared_profiles SET suspended_at = now() WHERE user_id = :u", u=user)
+
+
+def everything():
+    """Every sharing row a refused request must leave as it was."""
+    queries = (
+        "SELECT user_id, display_name, suspended_at IS NOT NULL FROM shared_profiles",
+        "SELECT id, title, owner_id, seq FROM shared_collections",
+        "SELECT collection_id, user_id, role FROM shared_members",
+        "SELECT id, collection_id, role, revoked_at IS NOT NULL, join_count FROM shared_links",
+        "SELECT id, version, author_id FROM shared_pages",
+        "SELECT id, state FROM shared_assets",
+        "SELECT collection_id, seq FROM shared_changes",
+        "SELECT page_id, user_id FROM shared_presence",
+        "SELECT blocker_id, blocked_id FROM shared_blocks",
+        "SELECT id, status FROM shared_reports",
+        "SELECT r2_key FROM shared_asset_deletions",
+    )
+    return [sorted(tuple(str(v) for v in row) for row in run_sql(q)) for q in queries]
+
+
+def page_together(client, user, collection_id):
+    page_id = uuid.uuid4()
+    r = save(client, user, collection_id, page_id, make_doc(user, [item()]), mode="together")
+    assert r.status_code == 201, r.text
+    return page_id
+
+
+# --- 19: reports -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("why", ["spam", "sexual", "harassment", "violence", "self_harm", "other"])
+def test_each_of_the_six_reasons_is_stored_and_answered_202(client, why):
+    collection_id, users, _ = party(client)
+    r = report(client, users["viewer"], collection_id, why)
+    assert r.status_code == 202, r.text
+    report_id = uuid.UUID(r.json()["report_id"])
+    assert r.json() == {"report_id": str(report_id)}
+    assert report_rows() == [(report_id, users["viewer"], collection_id, None, None, why, None, "open", False)]
+
+
+def test_a_report_names_the_page_the_person_and_the_trimmed_note(client):
+    collection_id, users, _ = party(client)
+    page_id = own_page(client, users["target"], collection_id)
+    r = report(client, users["editor"], collection_id, "harassment", page_id=page_id, user_id=users["target"],
+               note="  He keeps posting this.\nTwice,\tsee the page.  ")
+    assert r.status_code == 202, r.text
+    assert report_rows() == [(
+        uuid.UUID(r.json()["report_id"]), users["editor"], collection_id, page_id, users["target"], "harassment",
+        "He keeps posting this.\nTwice,\tsee the page.", "open", False,
+    )]
+
+
+@pytest.mark.parametrize("why", ["Spam", "nudity", "self-harm", "", " spam", None, 3, ["spam"], {"r": "spam"}])
+def test_a_reason_outside_the_six_is_422_invalid_reason(client, why):
+    collection_id, users, _ = party(client)
+    r = report(client, users["editor"], collection_id, why)
+    assert r.status_code == 422 and reason(r) == "invalid_reason", r.text
+    assert report_rows() == []
+
+
+@pytest.mark.parametrize(
+    "note, stored",
+    [
+        ("a" * 500, "a" * 500),
+        ("\u00e9" * 500, "\u00e9" * 500),  # characters, not bytes
+        ("  " + "a" * 500 + "\n", "a" * 500),  # trimmed first
+        ("line one\nline two\ttab", "line one\nline two\ttab"),
+        ("", None),
+        ("   ", None),
+        (None, None),
+    ],
+)
+def test_a_note_is_at_most_500_characters_trimmed(client, note, stored):
+    collection_id, users, _ = party(client)
+    r = report(client, users["editor"], collection_id, note=note)
+    assert r.status_code == 202, r.text
+    assert report_rows()[0][6] == stored
+
+
+@pytest.mark.parametrize("note", ["a" * 501, "\u00e9" * 501, "nul\x00", "escape\x1b[31m", "\ud800", 5, ["a"]])
+def test_a_note_too_long_not_text_or_with_control_characters_is_422_invalid_note(client, note):
+    collection_id, users, _ = party(client)
+    r = report(client, users["editor"], collection_id, note=note)
+    assert r.status_code == 422 and reason(r) == "invalid_note", r.text
+    assert report_rows() == []
+
+
+@pytest.mark.parametrize(
+    "role, status, why",
+    [("owner", 202, None), ("editor", 202, None), ("viewer", 202, None),
+     ("removed", 403, "not_member"), ("stranger", 403, "not_member")],
+)
+def test_members_may_report_and_others_need_a_link(client, role, status, why):
+    collection_id, users, _ = party(client)
+    r = report(client, users[role], collection_id)
+    assert r.status_code == status, r.text
+    if why:
+        assert r.json() == {"reason": why, "detail": "You are not a member of this collection."}
+        assert report_rows() == []
+    else:
+        assert len(report_rows()) == 1
+
+
+def test_a_link_holder_may_report_from_the_join_sheet_while_the_link_works(client):
+    collection_id, users, link_id = party(client)
+    stranger, removed = users["stranger"], users["removed"]
+    other = create(client, users["owner"], "Another")
+    other_link = add_link_row(other)
+    revoked = add_link_row(collection_id)
+    run_sql("UPDATE shared_links SET revoked_at = now() WHERE id = :l", l=revoked)
+    expired = add_link_row(collection_id, expires=dt.timedelta(seconds=-1))
+    refused = [token_for(other_link), token_for(revoked), token_for(expired), flip(token_for(link_id), 20),
+               "not-a-token", ""]
+    for token in refused:
+        r = report(client, stranger, collection_id, link_token=token)
+        assert r.status_code == 403 and reason(r) == "not_member", (token, r.text)
+    assert report_rows() == []
+    for who in (stranger, removed):
+        r = report(client, who, collection_id, "sexual", link_token=token_for(link_id))
+        assert r.status_code == 202, r.text
+    assert [(row[1], row[5]) for row in report_rows()] == [(stranger, "sexual"), (removed, "sexual")]
+
+
+def test_an_unknown_collection_page_or_person_is_404_and_a_bad_id_422(client):
+    collection_id, users, _ = party(client)
+    other = create(client, users["owner"], "Another")
+    elsewhere = own_page(client, users["owner"], other)
+    editor = users["editor"]
+    for r in (
+        report(client, editor, uuid.uuid4()),
+        report(client, editor, collection_id, page_id=uuid.uuid4()),
+        report(client, editor, collection_id, page_id=elsewhere),
+        report(client, editor, collection_id, user_id=uuid.uuid4()),
+    ):
+        assert r.status_code == 404 and r.json() == NOT_FOUND, r.text
+    for r in (
+        report(client, editor, "not-a-uuid"),
+        report(client, editor, collection_id, page_id="x"),
+        report(client, editor, collection_id, user_id=17),
+        client.post("/shared/reports", headers=auth(editor), json={"reason": "spam"}),
+    ):
+        assert r.status_code == 422 and reason(r) == "invalid_request", r.text
+    assert client.post("/shared/reports", json={"collection_id": str(collection_id), "reason": "spam"}).status_code == 401
+    assert report_rows() == []
+    # Anyone with an account may be named, in the collection or not.
+    assert report(client, editor, collection_id, user_id=users["stranger"]).status_code == 202
+
+
+def test_20_stored_reports_a_day_per_user_then_429_with_retry_after(client):
+    clock = Clock()
+    main.app.state.share_limits.reports.clock = clock
+    collection_id, users, _ = party(client)
+    editor, viewer = users["editor"], users["viewer"]
+    for _ in range(3):  # refused reports do not count
+        assert report(client, editor, collection_id, "nope").status_code == 422
+        assert report(client, editor, uuid.uuid4()).status_code == 404
+    for _ in range(20):
+        assert report(client, editor, collection_id).status_code == 202
+    r = report(client, editor, collection_id)
+    assert r.status_code == 429 and r.json() == {"reason": "rate_limited", "detail": "Too many requests; try again later."}
+    assert r.headers["Retry-After"] == "86400"
+    clock.now += 43200
+    assert report(client, editor, collection_id).headers["Retry-After"] == "43200"
+    assert report(client, viewer, collection_id).status_code == 202  # per user
+    clock.now += 43200
+    assert report(client, editor, collection_id).status_code == 202
+    assert len(report_rows()) == 22
+
+
+# --- the moderation webhook ---------------------------------------------------------------
+
+
+def test_the_webhook_post_holds_ids_the_reason_and_whether_a_note_exists_and_nothing_else(client, discord, r2):
+    ann = add_named_user(client, "Ann Markername")
+    sam = add_named_user(client, "Sam Markername")
+    collection_id = create(client, ann, "Collection Markertitle")
+    add_row(collection_id, sam, "editor")
+    photo = upload(client, r2, sam, collection_id)
+    page_id = uuid.uuid4()
+    doc = make_doc(sam, [item(), item("image", photo)], title="Page Markertitle")
+    doc["memory"]["items"][0]["content"]["text"]["text"] = "Text Markercontent"
+    assert save(client, sam, collection_id, page_id, doc).status_code == 201
+
+    r = report(client, ann, collection_id, "harassment", page_id=page_id, user_id=sam,
+               note="Note Markercontent: he wrote it twice")
+    assert r.status_code == 202, r.text
+    report_id = r.json()["report_id"]
+    assert len(discord.requests) == 1
+    sent = discord.requests[0]
+    assert (sent.method, str(sent.url)) == ("POST", WEBHOOK_URL)
+    assert sent.headers["content-type"] == "application/json"
+    assert json.loads(sent.content) == {
+        "content": "New shared report {r}\nreason: harassment\ncollection: {c}\npage: {p}\nnote: yes\n"
+                   "Read it with: `python -m sharing_admin show-report {r}`".format(r=report_id, c=collection_id,
+                                                                                  p=page_id),
+        "allowed_mentions": {"parse": []},
+    }
+    raw = sent.content.decode()
+    for content in ("Marker", "Ann", "Sam", "twice", "Lisbon", str(ann), str(sam), str(photo), "http", ".jpg",
+                    "c/" + str(collection_id)):
+        assert content not in raw, content
+    assert discord.committed_at_post == [1]  # stored and committed before the post
+    assert report_rows()[0][8] is True  # posted_at
+
+
+def test_a_report_without_page_or_note_says_none_and_no(client, discord):
+    collection_id, users, _ = party(client)
+    report_id = report(client, users["viewer"], collection_id, "other", user_id=users["editor"]).json()["report_id"]
+    assert discord.bodies() == [{
+        "content": "New shared report {r}\nreason: other\ncollection: {c}\npage: none\nnote: no\n"
+                   "Read it with: `python -m sharing_admin show-report {r}`".format(r=report_id, c=collection_id),
+        "allowed_mentions": {"parse": []},
+    }]
+
+
+@pytest.mark.parametrize(
+    "failure, error",
+    [(500, "status 500"), (429, "status 429"), (404, "status 404"),
+     (httpx.ConnectError("cannot reach " + WEBHOOK_URL), "ConnectError"),
+     (httpx.ReadTimeout("no answer from " + WEBHOOK_URL), "ReadTimeout")],
+)
+def test_a_failed_post_keeps_the_report_and_the_hourly_pass_posts_it_once(client, discord, records, failure, error):
+    collection_id, users, _ = party(client)
+    discord.answers = [failure]
+    r = report(client, users["editor"], collection_id, note="a note")
+    assert r.status_code == 202, r.text
+    report_id = r.json()["report_id"]
+    assert [row[8] for row in report_rows()] == [False]
+
+    failed = [e for e in logged(records) if e["msg"] == "shared report post failed"]
+    assert failed == [dict(failed[0], report_id=report_id, error=error)]
+    assert all(WEBHOOK_TOKEN not in json.dumps(e) for e in logged(records))
+
+    assert post_unposted(main.app.state.report_webhook) == {"shared_reports_posted": 1, "shared_reports_unposted": 0}
+    assert len(discord.requests) == 2 and discord.bodies()[0] == discord.bodies()[1]
+    assert [row[8] for row in report_rows()] == [True]
+    # Posted once: the next pass sends nothing.
+    assert post_unposted(main.app.state.report_webhook) == {"shared_reports_posted": 0, "shared_reports_unposted": 0}
+    assert len(discord.requests) == 2
+
+
+def test_the_hourly_pass_posts_oldest_first_and_stops_at_the_first_failure(client, discord):
+    collection_id, users, _ = party(client)
+    discord.answers = [503, 503, 503]
+    ids = [report(client, users["editor"], collection_id, why).json()["report_id"]
+           for why in ("spam", "violence", "other")]
+    assert len(discord.requests) == 3
+
+    discord.answers = [204, 503]
+    assert post_unposted(main.app.state.report_webhook) == {"shared_reports_posted": 1, "shared_reports_unposted": 2}
+    assert [b["content"].split("\n")[0] for b in discord.bodies()[3:]] == [
+        "New shared report " + ids[0], "New shared report " + ids[1]]
+
+    assert post_unposted(main.app.state.report_webhook) == {"shared_reports_posted": 2, "shared_reports_unposted": 0}
+    assert [b["content"].split("\n")[0] for b in discord.bodies()[5:]] == [
+        "New shared report " + ids[1], "New shared report " + ids[2]]
+    assert [row[8] for row in report_rows()] == [True, True, True]
+
+
+def test_a_report_whose_row_another_post_holds_is_skipped(client, discord):
+    import sharing_webhook
+
+    collection_id, users, _ = party(client)
+    discord.answers = [500]
+    report_id = uuid.UUID(report(client, users["editor"], collection_id).json()["report_id"])
+    hook = main.app.state.report_webhook
+
+    async def run(engine):
+        async with engine.connect() as holder:
+            tx = await holder.begin()
+            await holder.execute(text("SELECT 1 FROM shared_reports WHERE id = :r FOR UPDATE"), {"r": report_id})
+            skipped = await sharing_webhook.post_report(engine, hook, report_id)
+            await tx.rollback()
+        return skipped, await sharing_webhook.post_report(engine, hook, report_id)
+
+    assert with_engine(run) == (None, True)
+    assert len(discord.requests) == 2  # the route's failed post and the last one
+
+
+def test_without_the_setting_reports_are_stored_and_nothing_is_posted(client, records):
+    assert main.app.state.report_webhook is None
+    collection_id, users, _ = party(client)
+    assert report(client, users["editor"], collection_id).status_code == 202
+    assert [row[8] for row in report_rows()] == [False]
+    assert post_unposted(None) == {"shared_reports_posted": 0, "shared_reports_unposted": 1}
+    assert [(e["msg"], e.get("unposted")) for e in logged(records) if "shared reports" in e["msg"]] == [
+        ("shared reports wait: report webhook not configured", 1)]
+
+
+def test_an_error_after_the_answer_is_logged_by_type_and_the_report_kept(client, discord, records, monkeypatch):
+    import sharing_webhook
+
+    async def broken(*args):
+        raise RuntimeError("a database error quoting a row value: Markervalue")
+
+    monkeypatch.setattr(sharing_webhook, "post_report", broken)
+    collection_id, users, _ = party(client)
+    r = report(client, users["editor"], collection_id)
+    assert r.status_code == 202, r.text
+    failed = [e for e in logged(records) if e["msg"] == "shared report post failed"]
+    assert [(e["report_id"], e["error"]) for e in failed] == [(r.json()["report_id"], "RuntimeError")]
+    assert "Markervalue" not in json.dumps(logged(records))
+    assert [row[8] for row in report_rows()] == [False] and discord.requests == []
+
+
+def test_the_service_posts_to_the_configured_url(monkeypatch, clean_db):
+    fake = FakeDiscord()
+    monkeypatch.setenv("SHARING_REPORT_WEBHOOK_URL", WEBHOOK_URL)
+    monkeypatch.setattr(main, "WEBHOOK_TRANSPORT", httpx.MockTransport(fake))
+    with TestClient(main.app) as c:
+        assert "xyzzy" not in repr(main.app.state.report_webhook)
+        collection_id, users, _ = party(c)
+        assert report(c, users["owner"], collection_id).status_code == 202
+    assert [str(r.url) for r in fake.requests] == [WEBHOOK_URL]
+
+
+@pytest.mark.parametrize("url", ["http://discord.invalid/api/webhooks/1/xyzzy", "discord.invalid/xyzzy", "https://"])
+def test_a_webhook_url_that_is_not_https_stops_startup_without_quoting_it(monkeypatch, url):
+    monkeypatch.setenv("SHARING_REPORT_WEBHOOK_URL", url)
+    with pytest.raises(RuntimeError, match="SHARING_REPORT_WEBHOOK_URL is not an https URL") as err:
+        with TestClient(main.app):
+            pass
+    assert "xyzzy" not in str(err.value) and "discord" not in str(err.value)
+
+
+def test_the_hourly_pass_runs_the_report_posts_as_a_fifth_step(monkeypatch):
+    sleeps, done = [], []
+
+    async def fake_sleep(seconds):
+        sleeps.append(seconds)
+        if len(sleeps) == 2:
+            raise asyncio.CancelledError
+
+    def failing(name):
+        async def step(*args):
+            done.append((name, args[-1]))
+            raise RuntimeError("down")
+
+        return step
+
+    import sharing_webhook
+
+    monkeypatch.setattr(purge.asyncio, "sleep", fake_sleep)
+    for name in ("purge_accounts", "delete_expired", "sweep_shared_files", "prune_shared_feed"):
+        monkeypatch.setattr(purge, name, failing(name))
+    monkeypatch.setattr(sharing_webhook, "post_unposted", failing("post_unposted"))
+    hook = object()
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(purge.run_forever(None, None, hook))
+    assert [name for name, _ in done] == [
+        "purge_accounts", "delete_expired", "sweep_shared_files", "prune_shared_feed", "post_unposted"]
+    assert done[-1][1] is hook
+
+
+# --- 20: blocks -----------------------------------------------------------------------------
+
+
+def test_block_unblock_and_the_list_newest_first(client):
+    ann, sam = add_named_user(client, "Ann"), add_named_user(client, "Sam")
+    kim = new_user()  # no display name
+    assert client.put("/shared/blocks/{}".format(sam), headers=auth(ann)).status_code == 204
+    assert client.put("/shared/blocks/{}".format(sam), headers=auth(ann)).status_code == 204  # again
+    assert client.put("/shared/blocks/{}".format(kim), headers=auth(ann)).status_code == 204
+    assert client.put("/shared/blocks/{}".format(ann), headers=auth(kim)).status_code == 204
+    r = client.get("/shared/blocks", headers=auth(ann))
+    assert r.status_code == 200
+    assert r.json() == {"blocks": [{"user_id": str(kim), "display_name": None},
+                                   {"user_id": str(sam), "display_name": "Sam"}]}
+    assert client.get("/shared/blocks", headers=auth(sam)).json() == {"blocks": []}
+    sync = client.post("/shared/sync", headers=auth(ann), json={"cursors": {}}).json()
+    assert sync["blocked_user_ids"] == sorted([str(kim), str(sam)])
+
+    assert client.delete("/shared/blocks/{}".format(sam), headers=auth(ann)).status_code == 204
+    assert client.delete("/shared/blocks/{}".format(sam), headers=auth(ann)).status_code == 204  # none: 204
+    assert client.delete("/shared/blocks/{}".format(uuid.uuid4()), headers=auth(ann)).status_code == 204
+    assert client.get("/shared/blocks", headers=auth(ann)).json() == {
+        "blocks": [{"user_id": str(kim), "display_name": None}]}
+    assert blocks() == sorted([(ann, kim), (kim, ann)])
+
+    r = client.put("/shared/blocks/{}".format(ann), headers=auth(ann))
+    assert r.status_code == 422 and r.json() == {"reason": "invalid_request", "detail": "You can't block yourself."}
+    r = client.put("/shared/blocks/{}".format(uuid.uuid4()), headers=auth(ann))
+    assert r.status_code == 404 and r.json() == NOT_FOUND
+    r = client.put("/shared/blocks/not-a-uuid", headers=auth(ann))
+    assert r.status_code == 422 and reason(r) == "invalid_request"
+    assert client.put("/shared/blocks/{}".format(sam)).status_code == 401
+    assert client.get("/shared/blocks").status_code == 401
+    assert blocks() == sorted([(ann, kim), (kim, ann)])
+
+
+def test_blocking_removes_them_from_every_collection_the_blocker_owns(client, r2, records):
+    ann, sam, kim = (add_named_user(client, n) for n in ("Ann", "Sam", "Kim"))
+    c1, c2, c3, c4 = (create(client, ann, t) for t in ("One", "Two", "Three", "Four"))
+    add_row(c1, sam, "editor")
+    add_row(c2, sam, "viewer")
+    add_row(c3, sam, "removed")
+    elsewhere = create(client, kim, "Kim's")  # Ann and Sam are editors there
+    add_row(elsewhere, ann, "editor")
+    add_row(elsewhere, sam, "editor")
+    photo = upload(client, r2, sam, c1)
+    page_id = uuid.uuid4()
+    assert save(client, sam, c1, page_id, make_doc(sam, [item("image", photo)])).status_code == 201
+    kept = own_page(client, sam, elsewhere)
+    before = {c: len(feed(c)) for c in (c1, c2, c3, c4, elsewhere)}
+
+    assert client.put("/shared/blocks/{}".format(sam), headers=auth(ann)).status_code == 204
+
+    assert roles(c1)[sam] == roles(c2)[sam] == roles(c3)[sam] == "removed"
+    assert sam not in roles(c4) and roles(elsewhere)[sam] == "editor"
+    assert page_row(page_id) is None and queued() == {fake_r2.key(c1, photo)}
+    assert page_row(kept) is not None
+    new = {c: [(kind, ref) for _, kind, ref in feed(c)[before[c]:]] for c in before}
+    assert new == {c1: [("member", sam), ("page", page_id)], c2: [("member", sam)], c3: [], c4: [],
+                   elsewhere: []}
+    entry = [e for e in logged(records) if e["msg"] == "shared user blocked"]
+    assert [e["removed_from"] for e in entry] == [sorted([str(c1), str(c2)])]
+
+    # The owner's block and the removal both keep them out.
+    link = add_link_row(c1)
+    assert reason(join(client, sam, token_for(link))) == "cannot_join"
+    assert client.delete("/shared/blocks/{}".format(sam), headers=auth(ann)).status_code == 204
+    assert reason(join(client, sam, token_for(link))) == "cannot_join"  # still removed
+    assert client.delete(path(c1, "members", sam), headers=auth(ann)).status_code == 204  # allowed again
+    assert join(client, sam, token_for(link)).json() == {"collection_id": str(c1), "role": "editor"}
+
+
+def test_the_owners_block_refuses_a_join_and_another_members_does_not(client):
+    ann, sam, kim, lee = (add_named_user(client, n) for n in ("Ann", "Sam", "Kim", "Lee"))
+    collection_id = create(client, ann)
+    add_row(collection_id, kim, "editor")
+    link = add_link_row(collection_id)
+    assert client.put("/shared/blocks/{}".format(sam), headers=auth(ann)).status_code == 204
+    assert client.put("/shared/blocks/{}".format(lee), headers=auth(kim)).status_code == 204
+    r = join(client, sam, token_for(link))
+    assert r.status_code == 403 and r.json() == {"reason": "cannot_join", "detail": "You can't join this collection."}
+    assert join(client, lee, token_for(link)).status_code == 200
+    assert client.delete("/shared/blocks/{}".format(sam), headers=auth(ann)).status_code == 204
+    assert join(client, sam, token_for(link)).status_code == 200
+
+
+@pytest.mark.parametrize("first", ["join", "block"])
+def test_a_block_and_a_join_at_once_leave_them_out_either_way(clean_db, first):
+    with TestClient(main.app) as client:
+        ann, sam = add_named_user(client, "Ann"), add_named_user(client, "Sam")
+        collection_id = create(client, ann)
+        link = add_link_row(collection_id)
+    joining = ("POST", "/shared/links/{}/join".format(token_for(link)), sam, None)
+    blocking = ("PUT", "/shared/blocks/{}".format(sam), ann, None)
+    answers = race(collection_id, *((joining, blocking) if first == "join" else (blocking, joining)))
+    status = {name: r.status_code for name, r in zip((first, "block" if first == "join" else "join"), answers)}
+    if first == "join":  # in, then removed by the block
+        assert status == {"join": 200, "block": 204}
+        assert roles(collection_id)[sam] == "removed"
+    else:  # the join waited and then saw the block
+        assert status == {"block": 204, "join": 403}
+        assert sam not in roles(collection_id)
+
+
+# --- retention (design 9.4) -------------------------------------------------------------------
+
+
+def test_reports_are_kept_a_year_open_or_closed(clean_db):
+    for ago, status in (("1 year 1 day", "open"), ("1 year 1 day", "actioned"), ("11 months", "open"),
+                        ("11 months", "dismissed")):
+        run_sql(
+            "INSERT INTO shared_reports (collection_id, reason, status, created_at) "
+            "VALUES (gen_random_uuid(), 'spam', :s, now() - CAST(CAST(:ago AS text) AS interval))",
+            s=status, ago=ago,
+        )
+    assert run_purge()["shared_reports"] == 2
+    assert sorted(r[0] for r in run_sql("SELECT status FROM shared_reports")) == ["dismissed", "open"]
+    assert run_purge()["shared_reports"] == 0

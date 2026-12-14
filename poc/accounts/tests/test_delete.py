@@ -318,6 +318,7 @@ def test_retention_deletes_only_rows_past_their_period(clean_db):
             "ai_usage": 2,
             "app_attest_keys": 1,
             "taste_events": 1,
+            "shared_reports": 0,
         },
         **dict.fromkeys(SHARED_COUNTS, 0),
     )

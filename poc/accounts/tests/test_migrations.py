@@ -26,7 +26,7 @@ def _tables():
 
 def test_upgrade_creates_exactly_the_accounts_and_sharing_tables(migrated):
     assert _tables() == set(TABLES) | {"alembic_version"}
-    assert run_sql("SELECT version_num FROM alembic_version") == [("0006",)]
+    assert run_sql("SELECT version_num FROM alembic_version") == [("0007",)]
 
 
 def test_downgrade_to_base_drops_everything_and_upgrade_restores_it(migrated):
@@ -38,23 +38,66 @@ def test_downgrade_to_base_drops_everything_and_upgrade_restores_it(migrated):
     assert _tables() == set(TABLES) | {"alembic_version"}
 
 
-def test_downgrade_one_step_drops_only_the_sharing_tables_and_keeps_accounts_rows(migrated):
-    # 0006 on a database that already holds accounts: down one step and up
+def test_downgrade_below_0006_drops_only_the_sharing_tables_and_keeps_accounts_rows(migrated):
+    # 0006 on a database that already holds accounts: down below it and up
     # again, as an operator would roll it back on Neon.
     user = run_sql("INSERT INTO users (apple_sub, apple_team_id) VALUES ('mig-1', 'T') RETURNING id")[0][0]
     try:
-        command.downgrade(migrated, "-1")
+        command.downgrade(migrated, "0005")
         assert _tables() == set(ACCOUNTS_TABLES) | {"alembic_version"}
         assert run_sql("SELECT version_num FROM alembic_version") == [("0005",)]
         assert run_sql("SELECT id FROM users") == [(user,)]
 
         command.upgrade(migrated, "head")
         assert _tables() == set(TABLES) | {"alembic_version"}
-        assert run_sql("SELECT version_num FROM alembic_version") == [("0006",)]
+        assert run_sql("SELECT version_num FROM alembic_version") == [("0007",)]
         assert run_sql("SELECT id FROM users") == [(user,)]
     finally:
         command.upgrade(migrated, "head")
         run_sql("DELETE FROM users WHERE id = :u", u=user)
+
+
+def _columns(table):
+    return {
+        r[0]: r[1]
+        for r in run_sql(
+            "SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = :t", t=table
+        )
+    }
+
+
+def test_0007_down_and_up_keeps_reports_and_named_profiles(migrated):
+    # api #178: shared_reports.posted_at, and a profile that only holds a
+    # suspension. Down one step drops both; up again marks the reports
+    # already there as posted, so they are not posted a second time.
+    named, unnamed = (
+        run_sql("INSERT INTO users (apple_sub, apple_team_id) VALUES (:s, 'T') RETURNING id", s=s)[0][0]
+        for s in ("mig-7a", "mig-7b")
+    )
+    try:
+        run_sql("INSERT INTO shared_profiles (user_id, display_name, suspended_at) VALUES (:u, 'Ann', now())", u=named)
+        run_sql("INSERT INTO shared_profiles (user_id, suspended_at) VALUES (:u, now())", u=unnamed)
+        report = run_sql(
+            "INSERT INTO shared_reports (collection_id, reason) VALUES (gen_random_uuid(), 'spam') RETURNING id"
+        )[0][0]
+        assert _columns("shared_reports")["posted_at"] == "YES"
+        assert _columns("shared_profiles")["display_name"] == "YES"
+
+        command.downgrade(migrated, "-1")
+        assert run_sql("SELECT version_num FROM alembic_version") == [("0006",)]
+        assert "posted_at" not in _columns("shared_reports")
+        assert _columns("shared_profiles")["display_name"] == "NO"
+        assert run_sql("SELECT user_id, display_name FROM shared_profiles") == [(named, "Ann")]
+        assert run_sql("SELECT id FROM shared_reports") == [(report,)]
+
+        command.upgrade(migrated, "head")
+        assert run_sql("SELECT version_num FROM alembic_version") == [("0007",)]
+        assert run_sql("SELECT id, posted_at = created_at FROM shared_reports") == [(report, True)]
+        assert _columns("shared_profiles")["display_name"] == "YES"
+    finally:
+        command.upgrade(migrated, "head")
+        run_sql("DELETE FROM shared_reports")
+        run_sql("DELETE FROM users WHERE id IN (:a, :b)", a=named, b=unnamed)
 
 
 def _plan(sql):

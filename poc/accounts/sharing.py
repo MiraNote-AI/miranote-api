@@ -2,8 +2,10 @@
 join (collaboration v0, api #174). The collaboration design
 (MiraNote-AI/.github#40), sections 1.1-1.3, 3, 6.2 routes 1-4 and 6-12,
 6.3 and 6.5. Pages and files are in sharing_pages.py (api #175), sync in
-sharing_sync.py (api #176), and what leaves with a person who leaves, is
-removed or deletes their account is in sharing_purge.py (api #177).
+sharing_sync.py (api #176), what leaves with a person who leaves, is
+removed or deletes their account in sharing_purge.py (api #177), and
+reports, blocks and the moderation webhook in sharing_safety.py and
+sharing_webhook.py (api #178).
 
     GET    /shared/profile                                -> {"display_name"}
     PUT    /shared/profile               {display_name}   -> the same
@@ -276,6 +278,7 @@ RESETS_PER_DAY = 20
 LOOKUPS_PER_MINUTE = 60
 WRITES_PER_MINUTE = 60  # page writes (api #175)
 CALLS_PER_MINUTE = 300  # every signed-in /shared/* call, sync included (api #176)
+REPORTS_PER_DAY = 20  # reports stored (api #178)
 
 
 class Limits:
@@ -290,6 +293,8 @@ class Limits:
         self.writes = RateLimiter(WRITES_PER_MINUTE, 60, clock)
         # Per user, every route that needs one (count_call).
         self.calls = RateLimiter(CALLS_PER_MINUTE, 60, clock)
+        # Per user: reports that pass the checks (route 19, api #178).
+        self.reports = RateLimiter(REPORTS_PER_DAY, 86400, clock)
 
 
 def _limit(limiter: RateLimiter, key: str) -> None:
