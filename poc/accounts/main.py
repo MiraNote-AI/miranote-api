@@ -17,7 +17,9 @@ services run with METER_BETA_TOKENS on. Collaboration v0 (api #174):
 shared collections, members, invite links and join (sharing.py); api
 #175: shared pages and files on R2 (sharing_pages.py, storage.py), whose
 unused files the hourly pass deletes (purge.py); api #176: the sync feed
-(sharing_sync.py), whose old changes the hourly pass prunes.
+(sharing_sync.py), whose old changes the hourly pass prunes; api #179:
+the share link's web page, robots.txt and the universal-link file, on
+the share host only (share_site.py).
 
     GET /health -> {"status", "db"}; 503 when the database does not answer
     /auth/*, /.well-known/jwks.json, /me, DELETE /me -> see auth.py
@@ -26,6 +28,8 @@ unused files the hourly pass deletes (purge.py); api #176: the sync feed
     /subscriptions/sync, /appstore/notifications -> see subscriptions.py
     /events, /me/preferences -> see taste.py
     /shared/* -> see sharing.py, sharing_pages.py and sharing_sync.py
+    /s/{token}, /robots.txt, /.well-known/apple-app-site-association
+        (share host only) -> see share_site.py
 """
 
 from __future__ import annotations
@@ -52,6 +56,7 @@ import budget
 import config
 import db
 import purge
+import share_site
 import sharing
 import sharing_pages
 import sharing_sync
@@ -114,6 +119,7 @@ async def lifespan(app: FastAPI):
     app.state.internal_secret = config.internal_secret()
     app.state.share_link_key = config.share_link_key()
     app.state.share_limits = sharing.Limits()
+    app.state.share_site = share_site.from_config()
     app.state.budgets = budget.from_env()
     app.state.beta_caps = budget.beta_caps_from_env()
     app.state.taste_events_enabled = config.taste_events_enabled()
@@ -170,6 +176,9 @@ app.include_router(sharing.public_router)
 app.include_router(sharing_pages.router, dependencies=_SHARED_CALLS)
 app.include_router(sharing_sync.router, dependencies=_SHARED_CALLS)
 app.add_exception_handler(sharing.ShareError, sharing.share_error_handler)
+# The share link's page, robots.txt and the universal-link file (api #179):
+# public, on the share host only, counted per IP like the preview.
+app.include_router(share_site.router)
 
 
 @app.exception_handler(RequestValidationError)
@@ -181,20 +190,22 @@ async def _invalid_request(request: Request, exc: RequestValidationError):
     return await request_validation_exception_handler(request, exc)
 
 
-_SHARE_LINK_PATH = "/shared/links/"
+# The JSON preview and join, and the share page (api #179).
+_TOKEN_PATHS = ("/shared/links/", "/s/")
 
 
 def _loggable_path(path: str) -> str:
     """The path without an invite token: a token is a working link."""
-    if not path.startswith(_SHARE_LINK_PATH):
-        return path
-    _, slash, rest = path[len(_SHARE_LINK_PATH):].partition("/")
-    return _SHARE_LINK_PATH + "{token}" + slash + rest
+    for prefix in _TOKEN_PATHS:
+        if path.startswith(prefix):
+            _, slash, rest = path[len(prefix):].partition("/")
+            return prefix + "{token}" + slash + rest
+    return path
 
 
 # Logs method, path, status and time only. Never the body, the headers or
 # the query string: they carry identity tokens, refresh tokens and Apple's
-# signed payloads. Nor an invite token in a /shared/links/ path
+# signed payloads. Nor an invite token in a /shared/links/ or /s/ path
 # (_loggable_path). uvicorn's own access log (which prints the query string
 # and the path) is turned off in run.sh for the same reason.
 @app.middleware("http")

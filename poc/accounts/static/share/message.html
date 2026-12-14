@@ -1,0 +1,11 @@
+{#-
+  The one page for a link that does not work: unknown (404), expired,
+  revoked or deleted (410) all get the same words (design 8.2). "busy" is
+  the per-IP limit's 429. Nothing here depends on the link.
+-#}
+{% extends "base.html" %}
+
+{% block main %}
+<h1>{{ s.gone_title if kind == "gone" else s.busy_title }}</h1>
+<p>{{ s.gone_body if kind == "gone" else s.busy_body }}</p>
+{% endblock %}

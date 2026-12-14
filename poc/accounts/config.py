@@ -8,6 +8,7 @@ existing environment variables win.
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -126,6 +127,43 @@ def r2_settings() -> Optional[dict]:
         "access_key_id": values["R2_ACCESS_KEY_ID"],
         "secret_access_key": values["R2_SECRET_ACCESS_KEY"],
     }
+
+
+# The share link's web page (collaboration design 8, api #179): the host
+# it answers on, where Get MiraNote leads, the address Report writes to,
+# and the app ids in the universal-link file. All optional, with these
+# defaults. SHARE_INSTALL_URL is TestFlight or the beta form in January,
+# the App Store later; until it is set, the button leads to the website.
+# SHARE_APP_IDS lists more than one TEAMID.bundle id while the app moves
+# to another team (design 8.5); by default it is APPLE_TEAM_ID and
+# APPLE_BUNDLE_ID.
+SHARE_HOST_DEFAULT = "share.miranote.app"
+SHARE_INSTALL_URL_DEFAULT = "https://miranote.app/"
+SHARE_SAFETY_EMAIL_DEFAULT = "safety@miranote.app"  # Q15, the privacy policy
+_EMAIL = re.compile(r"[^@\s<>\"']+@[^@\s<>\"']+\.[A-Za-z]{2,}")
+_APP_ID = re.compile(r"[A-Z0-9]{10}\.[A-Za-z0-9.-]+")
+
+
+def share_site_settings() -> dict:
+    """The share page's settings, read per call. Raises RuntimeError for a
+    value that cannot be right: an install URL that is not https, a safety
+    address that is not one address, an app id that is not TEAMID.bundle."""
+    host = (os.getenv("SHARE_HOST", "").strip() or SHARE_HOST_DEFAULT).lower().rstrip(".")
+    if not host or "/" in host or ":" in host:
+        raise RuntimeError("SHARE_HOST must be a host name such as share.miranote.app, no scheme or port")
+    install_url = os.getenv("SHARE_INSTALL_URL", "").strip() or SHARE_INSTALL_URL_DEFAULT
+    if not install_url.startswith("https://") or any(c.isspace() for c in install_url):
+        raise RuntimeError("SHARE_INSTALL_URL must be an https:// URL (README.md, Share page)")
+    safety_email = os.getenv("SHARE_SAFETY_EMAIL", "").strip() or SHARE_SAFETY_EMAIL_DEFAULT
+    if not _EMAIL.fullmatch(safety_email):
+        raise RuntimeError("SHARE_SAFETY_EMAIL must be one email address")
+    app_ids = [a.strip() for a in os.getenv("SHARE_APP_IDS", "").split(",") if a.strip()]
+    if not app_ids:
+        app_ids = ["{}.{}".format(APPLE_TEAM_ID, APPLE_BUNDLE_ID)]
+    for app_id in app_ids:
+        if not _APP_ID.fullmatch(app_id):
+            raise RuntimeError("SHARE_APP_IDS must list TEAMID.bundle.id values, comma-separated")
+    return {"host": host, "install_url": install_url, "safety_email": safety_email, "app_ids": app_ids}
 
 
 # Tier 2 taste events (design 4.2). POST /events answers 404 unless this is
