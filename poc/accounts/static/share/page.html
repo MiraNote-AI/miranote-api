@@ -47,9 +47,9 @@
 <div class="snapshot placeholder"><svg viewBox="0 0 24 24" width="28" height="28" aria-hidden="true"><path fill="currentColor" d="M5 4h14a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zm0 2v9.6l3.3-3.3a1 1 0 0 1 1.4 0l2.8 2.8 4.3-4.3a1 1 0 0 1 1.4 0L19 11.6V6H5zm3.5 1.5a1.5 1.5 0 1 1 0 3 1.5 1.5 0 0 1 0-3z"/></svg><span>{{ s.no_preview }}</span></div>
 {% endif %}
 <h2>{{ page.title or s.untitled }}</h2>
-<p class="meta">{{ date(page.date) }} · {% if page.byline[0] == "owner" %}{{ s.added_by|replace("{owner}", page.byline[1]) }}{% elif page.byline[0] == "together" %}{{ s.made_together }}{% else %}{{ s.added_by_member }}{% endif %}</p>
+<p class="meta"><span>{{ date(page.date) }}</span> · <span>{% if page.byline[0] == "owner" %}{{ s.added_by|replace("{owner}", page.byline[1]) }}{% elif page.byline[0] == "together" %}{{ s.made_together }}{% else %}{{ s.added_by_member }}{% endif %}</span></p>
 {% if page.voice_clips %}
-<p class="voice"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-3.1a7 7 0 0 0 6-6.9h-2z"/></svg>{{ count(page.voice_clips, s.voice_one, s.voice_other) }}</p>
+<p class="voice"><svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true"><path fill="currentColor" d="M12 14a3 3 0 0 0 3-3V5a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3zm5-3a5 5 0 0 1-10 0H5a7 7 0 0 0 6 6.9V21h2v-3.1a7 7 0 0 0 6-6.9h-2z"/></svg><span><span>{{ count(page.voice_clips, s.voice_one, s.voice_other) }}</span> · <span>{{ s.listen }}</span></span></p>
 {% endif %}
 </li>
 {% endfor %}

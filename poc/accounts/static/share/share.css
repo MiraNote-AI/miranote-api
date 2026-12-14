@@ -24,6 +24,7 @@ a{color:var(--accent)}
 .placeholder{aspect-ratio:3/4;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--muted);font-size:.85rem}
 .voice{display:flex;align-items:center;gap:4px}
 .voice svg{flex:none}
+.meta span,.voice span span{display:inline-block;overflow-wrap:anywhere}
 .more{margin-top:24px}
 footer.site{border-top:1px solid var(--line);padding:20px 0 32px;font-size:.95rem}
 footer.site a{margin-right:18px}
