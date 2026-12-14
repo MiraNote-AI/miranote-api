@@ -15,7 +15,10 @@ off unless `TASTE_EVENTS_ENABLED=1`. Collaboration v0 (api #173): the
 `sharing_models.py`. api #174: the profile, collection, member, invite link
 and join routes under `/shared/*` (`sharing.py`, Sharing API below). api
 #175: shared pages and their files in R2 (`sharing_pages.py`, `storage.py`),
-and the hourly sweep of unused files (`purge.py`). Sync comes with api #176.
+and the hourly sweep of unused files (`purge.py`). api #177: what leaves
+the server with a person who leaves a shared collection, is removed or
+deletes their account (`sharing_purge.py`, run by leave and remove and by
+the purge). Sync comes with api #176.
 
 Stack: FastAPI, SQLAlchemy 2 (async) + asyncpg, Alembic, PostgreSQL 17.
 Only standard Postgres, written for a transaction-mode pooler (no statement
@@ -103,7 +106,8 @@ A token pair is `{"access_token", "refresh_token", "token_type": "Bearer",
   authorization code is not exchanged at sign-in, no Apple refresh token
   is ever stored, no email or name either. Signing in again while the account is marked
   for deletion purges it first and creates a new, empty account (design
-  7.1): its sessions go, its subscriptions and usage stay with no owner.
+  7.1): its sessions go, its subscriptions and usage stay with no owner,
+  and what it shared goes as in the hourly purge (Data retention).
 - Access tokens: ES256 JWT, 1 h, `kid` header, `iss` `miranote-accounts`,
   `aud` `miranote`, `sub` = our user id. `current_user` in `auth.py` is the
   dependency later routes use.
@@ -143,7 +147,12 @@ MiraNote under Sign in with Apple in their Apple ID settings.
 
 The purge (`purge.py`) then deletes the marked account: the service runs
 it a minute after start and then every hour, `.venv/bin/python purge.py`
-runs it once by hand. Signing in again with the same Apple ID purges the
+runs it once by hand. Each marked account is purged in its own
+transaction: what it holds in shared collections first (Data retention),
+then its row. An account that cannot be purged is logged by id
+(`account purge failed`, with the error's type) and counted as
+`users_failed`; the next pass tries it again, and the other accounts and
+the retention deletes go ahead. Signing in again with the same Apple ID purges the
 old account first and creates a new, empty one; its subscription has no
 owner and the first Restore reclaims it (Subscriptions API below,
 including the 30-day re-link limit).
@@ -175,8 +184,8 @@ files is kept as in the `shared_*` rows below (collaboration design, section
 | Apple tokens from the deletion code | never stored | revoked in the request | -- | Apple's revoke requirement |
 | Application logs (user id, request id; never content) | | not rewritten | 30 days | debugging |
 | Backups | | not rewritten | Neon restore window (6 h on Free, 7 days on Launch) + nightly `pg_dump` in R2, 30 days | recovery |
-| `shared_*` rows (pages, members, links, profiles) | kept | deleted at once by the request or within the hourly pass | -- | sharing |
-| Shared files (R2) | kept | queued, then deleted in the hourly pass | -- | sharing |
+| `shared_*` rows (pages, members, links, profiles) | kept | leaving or being removed: the person's pages and elements are deleted at once by the request; account deletion: within the hourly pass, owned collections passed to the editor who joined first or deleted, links revoked | -- | sharing |
+| Shared files (R2) | kept | keys queued at once (leave, removal) or by the purge, then deleted in R2 in the hourly pass, retried until R2 confirms | -- | sharing |
 | `shared_changes` (ids only, no content) | kept 30 days | | 30 days | sync |
 | `shared_reports` | kept | user ids set to null | 1 year | safety review, legal holds |
 
@@ -186,23 +195,35 @@ last two accounts rows rely on host jobs that are not in this repo yet
 R2 30-day lifecycle rule); the policy can state them only once those run.
 
 The four `shared_*` rows are sharing as designed (collaboration design 9.1
-and 9.4). The tables (api #173) and the collection, member and link routes
-(api #174) exist. The foreign keys already take a deleted account's
-profile, memberships, blocks and presence, and null its id on links and
-reports. The page and file routes and the R2 deletes (api #175) exist
-too: a deleted page or collection has its files' keys queued at once, and
-the hourly pass deletes them in R2, together with files no page has used
-for 7 days and uploads never saved in a page after 24 hours (Sharing API,
-Files). Not built yet: the sharing purge (api #177: it deletes the
-account's pages and files and passes its collections on) and the 30-day
-prune of `shared_changes`. Until #177 lands, an account that owns a
-collection or wrote a shared page or file cannot be purged: the purge and
-retention step of the hourly pass fails as a whole (the shared-file sweep
-still runs), and signing in again with its Apple ID fails
-(`tests/test_delete.py`). Since api #174 a user can create such a
-collection, and since api #175 write such pages and files, so these routes
-must not reach a live service before #177's purge step (Sharing API below).
-The policy can state these rows only once those run.
+and 9.4, decisions Q3 A and Q4 A), and since api #177 they are what runs
+(`sharing_purge.py`):
+
+- **Leaving or being removed** (route 7) takes the person's content out of
+  that collection at once, in the request's transaction: their own pages;
+  their elements on pages made together; every file they uploaded to the
+  collection. A page made together that they created and that still holds
+  someone else's elements passes to the one of those authors who joined
+  first; a page left without elements is deleted. A page that changes gets
+  a new version and loses its snapshot, so no image of their elements stays
+  in a preview, and a file of theirs that a page still names (another
+  member's element, the backdrop) is taken out of the page. Their presence
+  goes with them. The links they made stay: they are the collection's.
+- **Account deletion.** `DELETE /me` marks the account, and within the hour
+  the purge does the same in every collection, in that account's own
+  transaction and before its row is deleted. Each collection it owns
+  passes to the editor who joined first, or is deleted with its files when
+  no editor is left, viewers or not. The links it made are revoked; its
+  profile, memberships, presence and blocks (both ways) are deleted; reports
+  keep their rows with its ids set to null. Signing in again with the same
+  Apple ID does this at once.
+- **Files** have their keys queued in `shared_asset_deletions`, as a page or
+  collection delete does, and the hourly pass deletes them in R2, retried
+  until R2 confirms (Sharing API, the hourly sweep). Files no page has used
+  for 7 days and uploads never saved in a page after 24 hours go the same
+  way.
+
+Not built yet: the 30-day prune of `shared_changes` (api #176). The policy
+can state these rows once that runs and the service with them is deployed.
 
 ## Taste events
 
@@ -473,16 +494,19 @@ Shared collections (collaboration v0, api #174): `sharing.py`, design
 sections 1.1-1.3, 3, 6.2 routes 1-4 and 6-12, 6.3 and 6.5 of the
 [collaboration design](https://github.com/MiraNote-AI/.github/issues/40#issuecomment-7521404752).
 Pages and files (api #175): `sharing_pages.py` and `storage.py`, design 2,
-4.1-4.3, 6.2 routes 13-18, 6.3-6.5. Sync (#176) and the content rules of
-leave, remove and account deletion (#177) come later.
+4.1-4.3, 6.2 routes 13-18, 6.3-6.5. What leaves with a person who leaves,
+is removed or deletes their account (api #177): `sharing_purge.py`, design
+1.7 and 9.1-9.2 (Data retention above). Sync (#176) comes later.
 
 **Order (from the review of #173).** `shared_collections.owner_id`,
 `shared_pages.author_id` and `shared_assets.uploader_id` have no cascade,
-so until #177's purge step runs, an account that owns a collection or
-wrote a shared page or file cannot be deleted, and it stops the purge and
-retention step of every hourly pass (Data retention above). This can merge
-to dev, but must not be deployed to a live accounts service before #177's
-purge step.
+so an account that owns a collection or wrote a shared page or file can be
+deleted only once #177's purge step has passed the collection on and
+deleted the pages and files. Without it, such an account stopped the purge
+and retention step of every hourly pass and could not sign in again. That
+step is in this code since api #177, so the gate for deploying the sharing
+routes to a live accounts service is met once #177 is merged and deployed
+with them.
 
 | # | route | auth | body | answer |
 |---|---|---|---|---|
@@ -491,7 +515,7 @@ purge step.
 | 3 | `PUT /shared/collections/{id}` | user | `{"title"}` | 201 created (the caller is owner) / 200 renamed (owner): the collection; 409 `collection_limit`; 422 `invalid_title` |
 | 4 | `DELETE /shared/collections/{id}` | owner | | 204; the files' R2 keys are queued |
 | 6 | `PATCH /shared/collections/{id}/members/{user_id}` | owner | `{"role": "editor" \| "viewer"}` | the member; 409 `owner_must_transfer` (own role), `collection_full`, `collection_limit`; 422 `invalid_role` |
-| 7 | `DELETE /shared/collections/{id}/members/{user_id}` | self / owner | | 204: leave (self; the owner gets 409 `owner_must_transfer`) or remove (owner) |
+| 7 | `DELETE /shared/collections/{id}/members/{user_id}` | self / owner | | 204: leave (self; the owner gets 409 `owner_must_transfer`) or remove (owner); the person's content leaves with them |
 | 8 | `POST /shared/collections/{id}/owner` | owner | `{"user_id"}` | `{"collection_id", "owner_id", "role": "editor"}`; 409 `not_an_editor`, `collection_limit` |
 | 9 | `POST /shared/collections/{id}/links` | owner, editor | `{"role", "reset": false}` | `{"link_id", "role", "url", "expires_at"}`; `reset` is owner only; 422 `invalid_role`; 429 |
 | 10 | `DELETE /shared/collections/{id}/links/{link_id}` | owner | | 204, also when already revoked |
@@ -524,8 +548,12 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   removed member keeps a row with role `removed`: an old link answers 403
   `cannot_join`. The owner's `PATCH` back to a role brings them back in;
   the owner's `DELETE` of that row lets them join again. Leaving deletes
-  the row, so a member who left can join again. Leave and remove end the
-  membership only; their content rules are #177's.
+  the row, so a member who left can join again. Leave and remove also take
+  the person's content out of the collection, in the same transaction
+  (Data retention above). The owner cannot leave, so when the last editor
+  or viewer leaves, the owner stays on alone and nothing else happens. When
+  the owner's account is deleted with no editor left, the collection is
+  deleted, even if viewers remain (Q4 A, design 9.2).
 - **Join.** A member already in gets their own role back, whatever the
   link. Otherwise the link must work (410), the owner must not have
   removed or blocked the caller (403 `cannot_join`), the collection must
@@ -715,8 +743,9 @@ to the repo checkout):
 
 1. Pull, then do Setup above and `alembic upgrade head`. Since api #174,
    `.env` needs `SHARE_LINK_KEY`; since api #175 the four `R2_*`
-   settings for shared files (optional). The `/shared/*` routes must not
-   go live before api #177's purge step (Sharing API above).
+   settings for shared files (optional). The `/shared/*` routes need api
+   #177's purge step, which is in this code since #177 (Sharing API above,
+   Order).
 2. Start it: `poc/accounts/run.sh` (or under launchd, see
    `scripts/launchd/README.md`; it is not in `start_backends.sh` yet).
 3. In the beta tunnel's cloudflared config (the file the tunnel service

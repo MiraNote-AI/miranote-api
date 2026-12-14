@@ -1,13 +1,18 @@
-"""The purge and retention jobs (design 7.2). Both are plain DELETEs, safe
-to run any number of times, in any order, on any number of hosts.
+"""The purge and retention jobs (design 7.2). Both are safe to run any
+number of times, in any order, on any number of hosts.
 
-- Purge: every account marked by DELETE /me is deleted. The foreign keys
-  do the rest: its sessions go, and subscriptions and ai_usage keep their
-  rows with user_id set to null (pseudonymized). Taste events are
-  already gone: DELETE /me deletes them, and they cascade. The running
-  service does a pass FIRST_PURGE_DELAY after start, then every
-  PURGE_INTERVAL (main.py), well inside the 24 hours the app promises;
-  signing in again purges that one account at once (auth.py).
+- Purge: every account marked by DELETE /me is deleted, each in its own
+  transaction, so one that fails is logged (its id only) and left for the
+  next pass while the others and the retention deletes go ahead (api
+  #177). First what the account holds in shared collections goes
+  (sharing_purge.purge_account: its pages and elements, owned collections
+  passed on or deleted, its links revoked), then the users row; the
+  foreign keys do the rest: its sessions go, and subscriptions and
+  ai_usage keep their rows with user_id set to null (pseudonymized).
+  Taste events are already gone: DELETE /me deletes them, and they
+  cascade. The running service does a pass FIRST_PURGE_DELAY after start,
+  then every PURGE_INTERVAL (main.py), well inside the 24 hours the app
+  promises; signing in again purges that one account at once (auth.py).
 - Retention: rows past the periods in _retention are deleted, owned or
   not.
   app_store_notifications never held an owner: payloads are stored
@@ -39,6 +44,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
 import config
 import db
+import sharing_purge
 import storage
 from models import AiUsage, AppAttestKey, AppStoreNotification, Session, Subscription, TasteEvent, User
 from sharing_models import SharedAssetDeletion
@@ -87,25 +93,75 @@ def _retention(now: dt.datetime) -> Dict[str, Any]:
     }
 
 
-async def purge_deleted_accounts(conn: AsyncConnection, *where: Any) -> List[uuid.UUID]:
-    """Delete the accounts marked for deletion (narrowed by `where`);
-    returns their ids."""
-    purged = (
+async def purge_account(conn: AsyncConnection, user_id: uuid.UUID) -> Optional[Dict[str, int]]:
+    """Deletes one account marked for deletion, in the caller's transaction:
+    what it holds in shared collections first (design 9.1), then its users
+    row. Returns the shared counts, or None when the row is gone or not
+    marked (another pass, or a sign-in, got there first)."""
+    marked = (
         await conn.execute(
-            delete(users).where(users.c.deletion_requested_at.is_not(None), *where).returning(users.c.id)
+            select(users.c.id).where(users.c.id == user_id, users.c.deletion_requested_at.is_not(None))
+        )
+    ).scalar_one_or_none()
+    if marked is None:
+        return None
+    # Collections are locked before the users row (the routes' order).
+    shared = await sharing_purge.purge_account(conn, user_id)
+    gone = (
+        await conn.execute(
+            delete(users)
+            .where(users.c.id == user_id, users.c.deletion_requested_at.is_not(None))
+            .returning(users.c.id)
+        )
+    ).scalar_one_or_none()
+    if gone is None:
+        return None
+    log.info("account purged", extra=dict({k: v for k, v in shared.items() if v}, user_id=str(user_id)))
+    return shared
+
+
+async def purge_deleted_accounts(conn: AsyncConnection, *where: Any) -> List[uuid.UUID]:
+    """Delete the accounts marked for deletion (narrowed by `where`), in the
+    caller's transaction; returns their ids. Sign-in uses it for one
+    account; the hourly pass gives each account its own transaction
+    (run_once)."""
+    marked = (
+        await conn.execute(
+            select(users.c.id).where(users.c.deletion_requested_at.is_not(None), *where).order_by(users.c.id)
         )
     ).scalars().all()
-    for user_id in purged:
-        log.info("account purged", extra={"user_id": str(user_id)})
-    return list(purged)
+    return [user_id for user_id in marked if await purge_account(conn, user_id) is not None]
 
 
 async def run_once(engine: AsyncEngine, now: dt.datetime) -> Dict[str, int]:
-    """One purge and retention pass in one transaction; rows per table."""
+    """One purge and retention pass: each marked account in its own
+    transaction, then the retention deletes in one. Returns rows per table,
+    the accounts that could not be purged (users_failed), and what the
+    accounts held in shared collections (sharing_purge.COUNTS)."""
+    counts = {"users": 0, "users_failed": 0}
+    shared = sharing_purge.new_counts()
+    async with engine.connect() as conn:
+        marked = (
+            await conn.execute(
+                select(users.c.id).where(users.c.deletion_requested_at.is_not(None)).order_by(users.c.id)
+            )
+        ).scalars().all()
+    for user_id in marked:
+        try:
+            async with engine.begin() as conn:
+                done = await purge_account(conn, user_id)
+        except Exception as exc:  # noqa: BLE001 -- the next pass retries this one; the others go on
+            log.warning("account purge failed", extra={"user_id": str(user_id), "error": type(exc).__name__})
+            counts["users_failed"] += 1
+            continue
+        if done is not None:
+            counts["users"] += 1
+            for name, value in done.items():
+                shared[name] += value
     async with engine.begin() as conn:
-        counts = {"users": len(await purge_deleted_accounts(conn))}
         for table, stmt in _retention(now).items():
             counts[table] = (await conn.execute(stmt)).rowcount
+    counts.update(shared)
     log.info("purge run", extra=counts)
     return counts
 
@@ -229,7 +285,10 @@ async def _main() -> int:
     finally:
         await engine.dispose()
     for table, count in counts.items():
-        print("{}: {} row(s) deleted".format(table, count))
+        if table == "users_failed" or table in sharing_purge.COUNTS:
+            print("{}: {}".format(table, count))
+        else:
+            print("{}: {} row(s) deleted".format(table, count))
     for step, count in swept.items():
         print("{}: {}".format(step, count))
     return 0
