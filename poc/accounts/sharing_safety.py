@@ -2,7 +2,7 @@
 design (MiraNote-AI/.github#40) section 11 and 6.2 routes 19-20, for App
 Review Guideline 1.2 (user-generated content).
 
-    POST   /shared/reports  {collection_id, page_id?, user_id?, reason, note?, link_token?}
+    POST   /shared/reports  {collection_id?, page_id?, user_id?, reason, note?, link_token?}
                                            -> 202 {"report_id"}
     PUT    /shared/blocks/{user_id}        -> 204
     DELETE /shared/blocks/{user_id}        -> 204
@@ -12,7 +12,9 @@ A report is stored, then posted to the moderation webhook after its
 transaction commits (sharing_webhook.py); the moderator reads it and acts
 with `python -m sharing_admin` (sharing_admin.py). The reporter must be a
 member of the collection, or send a working link of it (`link_token`, the
-token of route 11: the join sheet's report). 20 reports a day per user.
+token of route 11: the join sheet's report). With `link_token`,
+`collection_id` may be left out: the collection is the link's (api #188;
+route 11 does not give the id). 20 reports a day per user.
 
 A block is the blocker's own: their phone hides the blocked user's pages
 and elements (sync sends `blocked_user_ids`, api #176), and the blocked
@@ -68,7 +70,8 @@ NOTE_CONTROLS = frozenset("\n\r\t")
 
 
 class ReportBody(BaseModel):
-    collection_id: uuid.UUID
+    # Left out from the join sheet, which has only the link (api #188).
+    collection_id: Optional[uuid.UUID] = None
     page_id: Optional[uuid.UUID] = None
     user_id: Optional[uuid.UUID] = None
     # Taken as they come and checked in the route, for its own codes.
@@ -107,7 +110,10 @@ async def post_report(
 ):
     """Stores the report and answers 202 {"report_id"}; the webhook post
     runs after the answer (sharing_webhook.post_after_commit). In order:
-    422 invalid_reason, 422 invalid_note; 404 for an unknown collection;
+    422 invalid_reason, 422 invalid_note; 422 invalid_request without
+    collection_id or link_token; 404 for an unknown collection id, or,
+    with link_token alone, 403 not_member for a link that does not work
+    (a bad token, revoked, expired, its collection deleted: one answer);
     403 not_member unless the caller is owner, editor or viewer, or sends
     a working link of this collection; 404 for a page not in the
     collection or a user id with no account; then 429 rate_limited past
@@ -115,15 +121,25 @@ async def post_report(
     if not isinstance(body.reason, str) or body.reason not in REASONS:
         raise ShareError(422, "invalid_reason", "The reason is one of: {}.".format(", ".join(REASONS)))
     note = _note(body.note)
-    collection_id = body.collection_id
+    if body.collection_id is None and body.link_token is None:
+        # The answer such a body got when collection_id was required.
+        raise ShareError(422, "invalid_request", "body.collection_id: missing")
     async with request.app.state.engine.begin() as conn:
-        found = (
-            await conn.execute(select(collections.c.id).where(collections.c.id == collection_id))
-        ).scalar_one_or_none()
-        if found is None:
-            raise sharing._not_found()
+        linked = await _link_collection(request, conn, body.link_token)
+        collection_id = body.collection_id
+        if collection_id is None:
+            # The join sheet's report (api #188): the link's collection.
+            if linked is None:
+                sharing._check(None, REPORT)  # 403 not_member, a stranger's answer
+            collection_id = linked
+        else:
+            found = (
+                await conn.execute(select(collections.c.id).where(collections.c.id == collection_id))
+            ).scalar_one_or_none()
+            if found is None:
+                raise sharing._not_found()
         role = await sharing._role(conn, collection_id, user_id)
-        if role not in sharing.RIGHTS and await _holds_link(request, conn, collection_id, body.link_token):
+        if role not in sharing.RIGHTS and linked == collection_id:
             via = "link"
         else:
             sharing._check(role, REPORT)
@@ -166,18 +182,20 @@ async def post_report(
     return JSONResponse({"report_id": str(report_id)}, status_code=202)
 
 
-async def _holds_link(request: Request, conn: Any, collection_id: uuid.UUID, token: Optional[str]) -> bool:
-    """Whether `token` is a link of this collection that still works
-    (route 11's checks, without its answers)."""
+async def _link_collection(request: Request, conn: Any, token: Optional[str]) -> Optional[uuid.UUID]:
+    """The collection of the link `token` names, while that link works
+    (route 11's checks, without its answers: the MAC, not revoked, not
+    expired); else None. A token whose collection was deleted has no link
+    row left, so it is None too, like a bad token."""
     if not token:
-        return False
+        return None
     link_id = sharing.read_token(request.app.state.share_link_key, token)
     if link_id is None:
-        return False
-    link = (
-        await conn.execute(select(links).where(links.c.id == link_id, links.c.collection_id == collection_id))
-    ).one_or_none()
-    return link is not None and link.revoked_at is None and link.expires_at > sharing._now()
+        return None
+    link = (await conn.execute(select(links).where(links.c.id == link_id))).one_or_none()
+    if link is None or link.revoked_at is not None or link.expires_at <= sharing._now():
+        return None
+    return link.collection_id
 
 
 # --- 20: blocks -------------------------------------------------------------------------

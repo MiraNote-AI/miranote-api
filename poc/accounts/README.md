@@ -554,7 +554,7 @@ with them.
 | 16 | `PUT /shared/collections/{id}/pages/{page_id}/presence` | member | `{"editing"}` | 204; 429 |
 | 17 | `POST /shared/collections/{id}/assets` | owner, editor | `{"asset_id", "page_id", "kind", "content_type", "byte_size", "sha256"}` | 201 `{"upload": {"url", "method": "PUT", "headers", "expires_at"}}` / 200 `{"ready": true}`; 409 `asset_conflict`; 413 `too_large`; 422 `unsupported_type`; 429 `quota_exceeded` + `used`, `limit`; 503 |
 | 18 | `POST /shared/collections/{id}/assets/urls` | member | `{"asset_ids"}` (at most 100) | `{"urls": {"<asset_id>": "<url>"}, "expires_at"}`; 503 |
-| 19 | `POST /shared/reports` | member, or a working link | `{"collection_id", "page_id"?, "user_id"?, "reason", "note"?, "link_token"?}` | 202 `{"report_id"}`; 422 `invalid_reason`, `invalid_note`; 403 `not_member`; 404; 429 |
+| 19 | `POST /shared/reports` | member, or a working link | `{"collection_id", "page_id"?, "user_id"?, "reason", "note"?, "link_token"?}`; `collection_id` may be left out when `link_token` is sent | 202 `{"report_id"}`; 422 `invalid_reason`, `invalid_note`, `invalid_request`; 403 `not_member`; 404; 429 |
 | 20 | `PUT /shared/blocks/{user_id}` | user | | 204; also removes them from the caller's collections; 404; 422 `invalid_request` (oneself) |
 | 20 | `DELETE /shared/blocks/{user_id}` | user | | 204, also when there was no block |
 | 20 | `GET /shared/blocks` | user | | `{"blocks": [{"user_id", "display_name"}]}`, newest first |
@@ -787,10 +787,16 @@ A collection is `{"id", "title", "owner_id", "seq", "created_at",
   Review 1.2). The reporter is an owner, editor or viewer of the
   collection, or sends a working link of it as `link_token` (the token of
   route 11, for the report on the join sheet); anyone else gets 403
-  `not_member`. `reason` is one of `spam`, `sexual`, `harassment`,
-  `violence`, `self_harm`, `other` (else 422 `invalid_reason`). `note` is
-  optional, trimmed, at most 500 characters, and may hold line breaks and
-  tabs but no other control character (422 `invalid_note`). `page_id` must
+  `not_member`. With `link_token`, `collection_id` may be left out (api
+  #188: route 11 does not give the id): the report is then the link's
+  collection's, and a token that does not work (bad, revoked, expired, or
+  its collection deleted) gets that same 403 `not_member`. With both, the
+  link must be of that collection. With neither, 422 `invalid_request`
+  (after the reason and note checks). `reason` is one of `spam`,
+  `sexual`, `harassment`, `violence`, `self_harm`, `other` (else 422
+  `invalid_reason`). `note` is optional, trimmed, at most 500
+  characters, and may hold line breaks and tabs but no other control
+  character (422 `invalid_note`). `page_id` must
   be a page of the collection and `user_id` an account (404). The report
   is stored with status `open`, then the answer is 202 `{"report_id"}`.
   20 reports a day per user (429 `rate_limited` with `Retry-After`).
