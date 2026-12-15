@@ -359,6 +359,170 @@ def test_20_stored_reports_a_day_per_user_then_429_with_retry_after(client):
     assert len(report_rows()) == 22
 
 
+# --- 19 with the link alone (api #188): the join sheet's report ------------------------------
+
+
+NOT_MEMBER = {"reason": "not_member", "detail": "You are not a member of this collection."}
+
+
+def report_by_link(client, user, token, reason="spam", **extra):
+    """Route 19 as the join sheet sends it: the link's token, no collection id
+    (route 11's preview does not give one)."""
+    body = {"reason": reason, "link_token": token}
+    body.update({k: str(v) if isinstance(v, uuid.UUID) else v for k, v in extra.items()})
+    return client.post("/shared/reports", headers=auth(user), json=body)
+
+
+def stored(records):
+    """(collection_id, user_id, via) of each `shared report stored` line."""
+    return [(e["collection_id"], e["user_id"], e["via"]) for e in logged(records) if e["msg"] == "shared report stored"]
+
+
+def test_a_link_holder_reports_with_the_token_alone_and_it_is_stored_against_the_links_collection(client, records):
+    collection_id, users, link_id = party(client)
+    other = create(client, users["owner"], "Another")
+    elsewhere = own_page(client, users["owner"], other)
+    page_id = own_page(client, users["target"], collection_id)
+    token = token_for(link_id)
+    stranger, removed = users["stranger"], users["removed"]
+
+    r = report_by_link(client, stranger, token, "harassment", page_id=page_id, user_id=users["target"],
+                       note="  Twice.\n")
+    assert r.status_code == 202, r.text
+    first = uuid.UUID(r.json()["report_id"])
+    r = report_by_link(client, removed, token, "sexual")
+    assert r.status_code == 202, r.text
+    second = uuid.UUID(r.json()["report_id"])
+    assert report_rows() == [
+        (first, stranger, collection_id, page_id, users["target"], "harassment", "Twice.", "open", False),
+        (second, removed, collection_id, None, None, "sexual", None, "open", False),
+    ]
+    assert stored(records) == [(str(collection_id), str(stranger), "link"), (str(collection_id), str(removed), "link")]
+    assert token not in json.dumps(logged(records))
+    # The page and person checks are the link's collection's, as with both fields.
+    assert report_by_link(client, stranger, token, page_id=elsewhere).json() == NOT_FOUND
+    assert report_by_link(client, stranger, token, user_id=uuid.uuid4()).json() == NOT_FOUND
+    assert len(report_rows()) == 2
+
+
+def test_a_member_may_report_with_the_token_alone_too(client, records):
+    collection_id, users, link_id = party(client)
+    create(client, users["owner"], "Another")
+    for role in ("owner", "editor", "viewer"):
+        r = report_by_link(client, users[role], token_for(link_id))
+        assert r.status_code == 202, (role, r.text)
+    assert [(row[1], row[2]) for row in report_rows()] == [
+        (users["owner"], collection_id), (users["editor"], collection_id), (users["viewer"], collection_id)]
+    # `via` says how the reporter may report, as with both fields: a member is a member.
+    assert stored(records) == [(str(collection_id), str(users[role]), "member") for role in ("owner", "editor", "viewer")]
+
+
+def test_a_token_alone_that_does_not_work_is_403_not_member_whatever_the_cause(client):
+    collection_id, users, link_id = party(client)
+    revoked = add_link_row(collection_id)
+    run_sql("UPDATE shared_links SET revoked_at = now() WHERE id = :l", l=revoked)
+    expired = add_link_row(collection_id, expires=dt.timedelta(seconds=-1))
+    deleted = create(client, users["owner"], "Deleted")
+    deleted_link = add_link_row(deleted)
+    assert client.delete(path(deleted), headers=auth(users["owner"])).status_code == 204
+    good = token_for(link_id)
+    refused = {
+        "revoked": token_for(revoked),
+        "expired": token_for(expired),
+        "collection deleted": token_for(deleted_link),
+        "another key": token_for(link_id, key="another key"),
+        "tampered": flip(good, 20),
+        "malformed": "not-a-token",
+        "one short": good[:-1],
+        "empty": "",
+    }
+    # A stranger cannot tell one cause from another, and a member without the
+    # collection id gets the same answer.
+    for who in ("stranger", "owner"):
+        for cause, token in refused.items():
+            r = report_by_link(client, users[who], token)
+            assert (r.status_code, r.json()) == (403, NOT_MEMBER), (who, cause, r.text)
+    assert report_rows() == []
+
+
+def test_without_a_collection_id_or_a_link_token_even_a_member_gets_422_invalid_request(client):
+    collection_id, users, _ = party(client)
+    owner = users["owner"]
+    page_id = own_page(client, owner, collection_id)
+    missing = {"reason": "invalid_request", "detail": "body.collection_id: missing"}
+    for body in (
+        {"reason": "spam"},
+        {"reason": "spam", "link_token": None},
+        {"reason": "spam", "collection_id": None, "link_token": None},
+        {"reason": "spam", "page_id": str(page_id), "user_id": str(users["editor"]), "note": "a note"},
+    ):
+        r = client.post("/shared/reports", headers=auth(owner), json=body)
+        assert (r.status_code, r.json()) == (422, missing), (body, r.text)
+    # The reason and the note are still checked first.
+    for body, why in (
+        ({"reason": "nope"}, "invalid_reason"),
+        ({"reason": "spam", "note": 5}, "invalid_note"),
+        ({"reason": "nope", "link_token": "not-a-token"}, "invalid_reason"),
+        ({"reason": "spam", "note": "nul\x00", "link_token": "not-a-token"}, "invalid_note"),
+    ):
+        r = client.post("/shared/reports", headers=auth(users["stranger"]), json=body)
+        assert r.status_code == 422 and reason(r) == why, (body, r.text)
+    assert report_rows() == []
+
+
+def test_with_both_fields_the_link_must_be_of_that_collection_as_before(client):
+    collection_id, users, link_id = party(client)
+    other = create(client, users["owner"], "Another")
+    other_link = add_link_row(other)
+    stranger = users["stranger"]
+    assert report(client, stranger, collection_id, link_token=token_for(link_id)).status_code == 202
+    # A working link of another collection does not count, and is not used instead.
+    r = report(client, stranger, collection_id, link_token=token_for(other_link))
+    assert (r.status_code, r.json()) == (403, NOT_MEMBER), r.text
+    # An unknown collection id is 404 before the link is looked at.
+    r = report(client, stranger, uuid.uuid4(), link_token=token_for(link_id))
+    assert (r.status_code, r.json()) == (404, NOT_FOUND), r.text
+    assert [(row[1], row[2]) for row in report_rows()] == [(stranger, collection_id)]
+
+
+def test_reports_by_the_link_alone_share_the_20_a_day_and_refused_ones_do_not_count(client):
+    clock = Clock()
+    main.app.state.share_limits.reports.clock = clock
+    collection_id, users, link_id = party(client)
+    stranger, token = users["stranger"], token_for(link_id)
+    for _ in range(3):  # refused reports do not count
+        assert report_by_link(client, stranger, "not-a-token").status_code == 403
+        assert report_by_link(client, stranger, token, "nope").status_code == 422
+        assert client.post("/shared/reports", headers=auth(stranger), json={"reason": "spam"}).status_code == 422
+    for _ in range(10):
+        assert report_by_link(client, stranger, token).status_code == 202
+        assert report(client, stranger, collection_id, link_token=token).status_code == 202
+    r = report_by_link(client, stranger, token)
+    assert (r.status_code, r.json()["reason"], r.headers["Retry-After"]) == (429, "rate_limited", "86400")
+    assert report(client, stranger, collection_id, link_token=token).status_code == 429
+    clock.now += 86400
+    assert report_by_link(client, stranger, token).status_code == 202
+    assert len(report_rows()) == 21
+
+
+def test_the_post_of_a_report_by_the_link_alone_names_the_links_collection(client, discord):
+    collection_id, users, link_id = party(client)
+    create(client, users["owner"], "Another")
+    page_id = own_page(client, users["target"], collection_id)
+    r = report_by_link(client, users["stranger"], token_for(link_id), "violence", page_id=page_id, note="see it")
+    assert r.status_code == 202, r.text
+    report_id = r.json()["report_id"]
+    assert discord.bodies() == [{
+        "content": "New shared report {r}\nreason: violence\ncollection: {c}\npage: {p}\nnote: yes\n"
+                   "Read it with: `python -m sharing_admin show-report {r}`".format(r=report_id, c=collection_id,
+                                                                                  p=page_id),
+        "allowed_mentions": {"parse": []},
+    }]
+    assert token_for(link_id) not in discord.requests[0].content.decode()
+    assert discord.committed_at_post == [1]
+    assert report_rows()[0][8] is True
+
+
 # --- the moderation webhook ---------------------------------------------------------------
 
 
