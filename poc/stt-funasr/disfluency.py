@@ -93,11 +93,17 @@ def _spoken_repeat(us, keep, j, n):
     that the speaker restarts after a pause ("wo3, wo3 ...") has a separator
     between. Also an English word of DOUBLES, and an interjection said 3+
     times in a row.
+
+    A run of one unit said 4+ times ("no no no no") is decided by the
+    one-unit rule, not matched as 2- or 3-unit copies, so how often it was
+    said does not change whether it stays.
     """
     copies = keep[j:j + 2 * n]
     if not us[copies[0]][0].isascii() and n <= 2 and copies[-1] - copies[0] == 2 * n - 1:
         return True
     if n != 1:
+        if len({us[i][1] for i in copies}) == 1:
+            return _spoken_repeat(us, keep, j, 1)
         return False
     key = us[keep[j]][1]
     return key in DOUBLES or (key in INTERJECTIONS and _run_length(us, keep, j) >= 3)

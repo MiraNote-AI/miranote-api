@@ -81,3 +81,18 @@ def test_meaningful_repeats_stay(text):
 ])
 def test_only_dashed_fragments_and_stutters_go(text, expected):
     assert clean(text) == expected
+
+
+# Said four times, the 2-unit pass matched "no no" against "no no" before the
+# 1-unit rule saw the run, and "no no no no" came out as "no". A run of one
+# unit is now decided by the 1-unit rule, however long it is.
+@pytest.mark.parametrize("text, expected", [
+    ("no no no no", "no no no no"),
+    ("yes yes yes yes yes yes", "yes yes yes yes yes yes"),
+    ("对，对，对，对",          # dui4 x4, with commas
+     "对，对，对，对"),
+    ("I I I I went", "I went"),                               # a stutter still goes
+    (WO + COMMA + WO + COMMA + WO + COMMA + WO + JUE + DE, WO + JUE + DE),
+])
+def test_a_run_of_one_word_does_not_depend_on_its_length(text, expected):
+    assert clean(text) == expected
