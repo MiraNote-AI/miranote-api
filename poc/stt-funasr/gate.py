@@ -35,7 +35,14 @@ NUMBERS = {"zero", "one", "two", "three", "four", "five", "six", "seven", "eight
            "nine", "ten", "eleven", "twelve", "thirteen", "fourteen", "fifteen",
            "sixteen", "seventeen", "eighteen", "nineteen", "twenty", "thirty",
            "forty", "fifty", "sixty", "seventy", "eighty", "ninety", "hundred",
-           "thousand", "million", "billion"} | set(
+           "thousand", "million", "billion",
+           # ordinals: thirteenth -> thirtieth is thirteen -> thirty on a date
+           "first", "second", "third", "fourth", "fifth", "sixth", "seventh",
+           "eighth", "ninth", "tenth", "eleventh", "twelfth", "thirteenth",
+           "fourteenth", "fifteenth", "sixteenth", "seventeenth", "eighteenth",
+           "nineteenth", "twentieth", "thirtieth", "fortieth", "fiftieth",
+           "sixtieth", "seventieth", "eightieth", "ninetieth", "hundredth",
+           "thousandth", "millionth", "billionth"} | set(
     "\u96f6\u3007\u4e00\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b"
     "\u4e5d\u5341\u767e\u5343\u4e07\u4ebf")
 PRONOUNS = {"me", "my", "mine", "you", "your", "yours", "he", "him", "his",

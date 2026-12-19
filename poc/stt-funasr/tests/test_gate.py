@@ -45,6 +45,17 @@ def test_pronoun_swaps_inside_contractions_are_refused(h0, h1):
     assert take(h0, h1) == (h0, 0)
 
 
+# The thirteen -> thirty probe as an ordinal (a date, a floor): ordinals were
+# not in NUMBERS, so these were taken.
+@pytest.mark.parametrize("h0, h1", [
+    ("on the thirteenth of May", "on the thirtieth of May"),
+    ("the fourteenth floor", "the fortieth floor"),
+    ("my fifteenth try", "my fiftieth try"),
+])
+def test_ordinal_changes_are_refused(h0, h1):
+    assert take(h0, h1) == (h0, 0)
+
+
 @pytest.mark.parametrize("h0, h1", [
     ("I opened notion today", "I opened Nocean today"),      # tests/test_service.py
     ("I can't go", "I cannot go"),                           # same polarity
