@@ -38,6 +38,8 @@ Replaces beta_auth.install on every AI service. A request carries
   /usage/reserve_beta call as the beta token but tagged account="tooling":
   its own daily cap, counted and excluded from the beta pool, so a bulk
   eval run never spends a tester's daily cap or shows up in tester metrics.
+  A value also in BETA_TOKENS stays a beta token (startup warns), so the
+  token shipped in every build never takes this path.
 
 Fail closed: when the accounts service cannot be reached for a signed-in
 call (or its keys were never fetched), the answer is 503
@@ -599,6 +601,10 @@ def install(
     else:
         print("[ai_auth] beta metering off (METER_BETA_TOKENS): beta-token and tooling-token "
               "calls never reach the accounts service")
+    also_beta = beta_auth.tooling_tokens_also_beta()
+    if also_beta:
+        print("[ai_auth] WARNING: {} TOOLING_TOKENS value(s) also in BETA_TOKENS -- served as beta "
+              "tokens, not tooling".format(also_beta))
     tooling_token_count = len(beta_auth.tooling_tokens())
     if tooling_token_count:
         print("[ai_auth] tooling gate active, {} token(s) configured".format(tooling_token_count))

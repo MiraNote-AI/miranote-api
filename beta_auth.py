@@ -81,10 +81,24 @@ def beta_tokens() -> List[str]:
     return [token.strip() for token in raw.split(",") if token.strip()]
 
 
-def tooling_tokens() -> List[str]:
-    """Same contract as beta_tokens(), for TOOLING_TOKENS."""
+def _listed_tooling_tokens() -> List[str]:
     raw = os.environ.get(TOOLING_TOKEN_ENV_VAR, "")
     return [token.strip() for token in raw.split(",") if token.strip()]
+
+
+def tooling_tokens() -> List[str]:
+    """Same contract as beta_tokens(), for TOOLING_TOKENS, less any value
+    also in BETA_TOKENS: that one ships in every TestFlight build, so it
+    stays a beta token (refused with ACCEPT_BETA_TOKENS off, metered in the
+    beta pool) whichever other list also names it."""
+    beta = set(beta_tokens())
+    return [token for token in _listed_tooling_tokens() if token not in beta]
+
+
+def tooling_tokens_also_beta() -> int:
+    """How many TOOLING_TOKENS values are also in BETA_TOKENS: a count for
+    the startup warning, never the values."""
+    return len(set(_listed_tooling_tokens()) & set(beta_tokens()))
 
 
 class TokenRateLimiter:

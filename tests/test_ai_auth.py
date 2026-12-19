@@ -453,6 +453,22 @@ def test_tooling_token_is_metered_with_beta_metering_on(client, fake, monkeypatc
     assert fake.calls == ["/usage/reserve_beta", "/usage/settle"]
 
 
+def test_a_beta_token_also_listed_as_tooling_stays_a_beta_token(client, fake, monkeypatch):
+    """A BETA_TOKENS value ships in every TestFlight build. Listing it in
+    TOOLING_TOKENS too must not carry it past ACCEPT_BETA_TOKENS=0, nor move
+    its calls out of the beta pool into the tooling account."""
+    monkeypatch.setenv("TOOLING_TOKENS", "tooling-token,beta-token")
+    monkeypatch.setenv("ACCEPT_BETA_TOKENS", "0")
+    r = client.post("/expand", headers=dict(BETA, **{"X-Request-ID": str(uuid.uuid4())}))
+    assert r.status_code == 401 and r.json()["reason"] == "invalid_token"
+    monkeypatch.delenv("ACCEPT_BETA_TOKENS")
+    assert client.post("/expand", headers=dict(BETA, **{"X-Request-ID": str(uuid.uuid4())})).status_code == 200
+    assert fake.beta_charged("expand") == 1 and fake.tooling_charged("expand") == 0
+    # The real tooling token in the same list is unaffected.
+    assert client.post("/expand", headers=dict(TOOLING, **{"X-Request-ID": str(uuid.uuid4())})).status_code == 200
+    assert fake.tooling_charged("expand") == 1
+
+
 def test_beta_metering_off_needs_no_secret_and_no_accounts_service(client, fake, monkeypatch):
     """The live beta host today: ACCOUNTS_INTERNAL_SECRET empty and nothing
     on ACCOUNTS_URL. Every beta call answers as its handler does, errors
@@ -532,6 +548,20 @@ def test_startup_log_announces_the_tooling_gate_when_configured(monkeypatch, cap
     ai_auth.install(FastAPI())
     out = capsys.readouterr().out
     assert "[ai_auth] tooling gate active, 2 token(s) configured" in out
+
+
+def test_startup_warns_when_a_tooling_token_is_also_a_beta_token(monkeypatch, capsys):
+    """The overlap is a misconfiguration: say so at startup, by count only,
+    and do not count the shared value as a tooling token."""
+    monkeypatch.setenv("BETA_TOKENS", "b1,in-both-lists-7f3a")
+    monkeypatch.setenv("TOOLING_TOKENS", "t1,in-both-lists-7f3a")
+    monkeypatch.setenv("ACCOUNTS_INTERNAL_SECRET", "s")
+    ai_auth.install(FastAPI())
+    out = capsys.readouterr().out
+    assert ("[ai_auth] WARNING: 1 TOOLING_TOKENS value(s) also in BETA_TOKENS -- "
+            "served as beta tokens, not tooling") in out
+    assert "[ai_auth] tooling gate active, 1 token(s) configured" in out
+    assert "in-both-lists-7f3a" not in out
 
 
 # -- X-Internal-Secret: another AI service forwarding an already-metered call --
