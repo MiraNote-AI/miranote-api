@@ -11,6 +11,17 @@ Three modes are run over HTTP: none (no hotwords at all), defaults (the
 service's shared list), and user (user context ahead of the defaults, exactly
 what voice-to-text sends). No audio or reference text is written to the repo;
 results go to --out.
+
+--url and --token-env default to the local stt-funasr service and its own
+STT_FUNASR_TOKEN (service.py); the token comes from that environment
+variable only, never from the TestFlight beta token. This script speaks
+stt-funasr's /transcribe (use_default_hotwords and hotwords in, text out),
+not MiraNote's voice-to-text route, whose answer has no `text`: the tooling
+token (TOOLING_TOKENS, api #160) is for scripts that call that route, not
+for this one. Since 2026-12-18 the beta's dictation runs on the stt-funasr
+instance behind https://beta-stt.miranote.app, so a run against that
+instance -- through the tunnel or on its own host -- competes with
+testers' calls.
 """
 import argparse
 import collections
@@ -90,6 +101,17 @@ def mine_pairs(score, items, plain):
     return [{"from": a, "to": b} for (a, b), _ in found.most_common(N_PAIRS)]
 
 
+def token(env_var: str) -> str:
+    value = os.environ.get(env_var)
+    if not value:
+        raise SystemExit(
+            f"{env_var} is not set: export the bearer token of the stt-funasr "
+            "instance at --url (STT_FUNASR_TOKEN for a local one, service.py). "
+            "Never the TestFlight beta token."
+        )
+    return value
+
+
 def transcribe(url, headers, path, extra):
     t0 = time.perf_counter()
     with open(path, "rb") as handle:
@@ -109,7 +131,7 @@ def main():
     eval_dir, out_dir = Path(args.eval_dir), Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     score = load_score(eval_dir)
-    headers = {"Authorization": f"Bearer {os.environ[args.token_env]}"}
+    headers = {"Authorization": f"Bearer {token(args.token_env)}"}
 
     rows = []
     for name in ("manifest_synthetic.jsonl", "manifest_real.jsonl"):

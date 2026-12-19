@@ -13,7 +13,9 @@ retention jobs (purge.py), run here a minute after start, then every
 hour. Step 8: taste events and their switch (taste.py), off unless
 TASTE_EVENTS_ENABLED=1. api #41: the shared beta token reserves and is
 daily-capped too (/usage/reserve_beta, caps in budget.py) while the AI
-services run with METER_BETA_TOKENS on. Collaboration v0 (api #174):
+services run with METER_BETA_TOKENS on. api #160: the internal tooling
+token reserves through the same route under the same switch, under its
+own daily cap. Collaboration v0 (api #174):
 shared collections, members, invite links and join (sharing.py); api
 #175: shared pages and files on R2 (sharing_pages.py, storage.py), whose
 unused files the hourly pass deletes (purge.py); api #176: the sync feed
@@ -132,10 +134,12 @@ async def lifespan(app: FastAPI):
     app.state.share_site = share_site.from_config()
     app.state.budgets = budget.from_env()
     app.state.beta_caps = budget.beta_caps_from_env()
+    app.state.tooling_caps = budget.tooling_caps_from_env()
     app.state.taste_events_enabled = config.taste_events_enabled()
     # {} = no budget; so the log shows whether the kill switch is armed.
     log.info("daily budgets", extra={"budgets": {k: str(v) for k, v in sorted(app.state.budgets.items())}})
     log.info("beta daily caps", extra={"beta_caps": dict(sorted(app.state.beta_caps.items()))})
+    log.info("tooling daily caps", extra={"tooling_caps": dict(sorted(app.state.tooling_caps.items()))})
     app.state.signer = tokens.Signer(config.signing_key_pem(), config.previous_public_key_pem())
     app.state.engine = db.create_engine(config.database_url())
     app.state.apple_keys = apple.AppleKeys(httpx.AsyncClient(timeout=5, transport=APPLE_TRANSPORT))

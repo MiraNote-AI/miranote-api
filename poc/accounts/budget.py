@@ -46,6 +46,14 @@ quota does: {"reason": "quota", "feature", "plan": "beta", "limit",
 "resets_at"}. Counted the same way as a user cap (quotas.py): `ok` rows
 and `pending` rows younger than PENDING_COUNTS_FOR, reset at the next UTC
 midnight.
+
+Tooling daily caps (api #160, same mechanism): the same flat per-route cap
+for the internal tooling token (beta_auth.TOOLING_TOKENS), counted and
+capped separately from the beta pool under its own device key so an eval
+run neither spends testers' daily cap nor lands in their usage rows.
+
+    TOOLING_DAILY_CAP_<FEATURE>   same features as above; unset = the
+                                  default below
 """
 
 from __future__ import annotations
@@ -93,6 +101,29 @@ _DEFAULT_BETA_CAPS = {
     "transcribe": 300,
 }
 
+# Tags a row made by the internal tooling token (api #160): STT eval scripts
+# and the like, calling the deployed service directly.
+TOOLING_DEVICE_KEY = "tooling"
+TOOLING_CAP_ENV_PREFIX = "TOOLING_DAILY_CAP"
+
+# feature -> default daily request cap for the tooling token. transcribe is
+# generous because this is the token's actual use case (STT eval runs); the
+# 2026-12-09 incident that prompted api #160 was about 2,750 calls in a day
+# against the shared beta token's 300/day cap. Other features default low:
+# nothing in the repo uses the tooling token for them yet. Override with
+# TOOLING_DAILY_CAP_<FEATURE>.
+_DEFAULT_TOOLING_CAPS = {
+    "chat": 50,
+    "expand": 50,
+    "image_generate": 20,
+    "image_edit": 20,
+    "photo_push": 20,
+    "mood": 50,
+    "describe": 50,
+    "collections_round": 50,
+    "transcribe": 5000,
+}
+
 # (day, scope) pairs already logged, so a tripped budget logs once a day
 # per process, not on every refused request.
 _tripped: Set[Tuple[dt.date, str]] = set()
@@ -127,13 +158,10 @@ def from_env() -> Dict[str, Decimal]:
     return budgets
 
 
-def beta_caps_from_env() -> Dict[str, int]:
-    """feature -> daily request cap for the shared beta token. Read once at
-    startup; a malformed value stops the service rather than running
-    unbounded."""
+def _caps_from_env(prefix: str, defaults: Dict[str, int]) -> Dict[str, int]:
     caps = {}
-    for feature, default in _DEFAULT_BETA_CAPS.items():
-        name = "{}_{}".format(BETA_CAP_ENV_PREFIX, feature.upper())
+    for feature, default in defaults.items():
+        name = "{}_{}".format(prefix, feature.upper())
         raw = os.environ.get(name, "").strip()
         if not raw:
             caps[feature] = default
@@ -146,6 +174,18 @@ def beta_caps_from_env() -> Dict[str, int]:
             raise RuntimeError("{} must be 0 or more: {!r}".format(name, raw))
         caps[feature] = value
     return caps
+
+
+def beta_caps_from_env() -> Dict[str, int]:
+    """feature -> daily request cap for the shared beta token. Read once at
+    startup; a malformed value stops the service rather than running
+    unbounded."""
+    return _caps_from_env(BETA_CAP_ENV_PREFIX, _DEFAULT_BETA_CAPS)
+
+
+def tooling_caps_from_env() -> Dict[str, int]:
+    """Like beta_caps_from_env, for the internal tooling token (api #160)."""
+    return _caps_from_env(TOOLING_CAP_ENV_PREFIX, _DEFAULT_TOOLING_CAPS)
 
 
 def day_start(now: dt.datetime) -> dt.datetime:
@@ -167,12 +207,12 @@ async def spend_today(conn: AsyncConnection, now: dt.datetime) -> Dict[str, Deci
     return {feature: spent for feature, spent in rows}
 
 
-async def beta_usage_today(conn: AsyncConnection, feature: str, now: dt.datetime) -> int:
-    """Units the shared beta token has used today (UTC) against `feature`:
-    `ok` rows and `pending` rows younger than PENDING_COUNTS_FOR, the same
-    rule a user cap uses (quotas.usage)."""
+async def _device_usage_today(conn: AsyncConnection, device_key_id: str, feature: str, now: dt.datetime) -> int:
+    """Units `device_key_id` has used today (UTC) against `feature`: `ok`
+    rows and `pending` rows younger than PENDING_COUNTS_FOR, the same rule a
+    user cap uses (quotas.usage)."""
     counted = and_(
-        ai_usage.c.device_key_id == BETA_DEVICE_KEY,
+        ai_usage.c.device_key_id == device_key_id,
         ai_usage.c.feature == feature,
         or_(
             ai_usage.c.status == "ok",
@@ -184,22 +224,53 @@ async def beta_usage_today(conn: AsyncConnection, feature: str, now: dt.datetime
     return int(used)
 
 
-async def beta_quota(
-    conn: AsyncConnection, feature: str, units: int, caps: Dict[str, int], now: dt.datetime
+async def beta_usage_today(conn: AsyncConnection, feature: str, now: dt.datetime) -> int:
+    """Units the shared beta token has used today (UTC) against `feature`."""
+    return await _device_usage_today(conn, BETA_DEVICE_KEY, feature, now)
+
+
+async def tooling_usage_today(conn: AsyncConnection, feature: str, now: dt.datetime) -> int:
+    """Units the tooling token has used today (UTC) against `feature`."""
+    return await _device_usage_today(conn, TOOLING_DEVICE_KEY, feature, now)
+
+
+async def _device_quota(
+    conn: AsyncConnection,
+    device_key_id: str,
+    plan: str,
+    feature: str,
+    units: int,
+    caps: Dict[str, int],
+    now: dt.datetime,
 ) -> Optional[Dict[str, Any]]:
-    """The 429 body when the shared beta token has reached its daily cap on
+    """The 429 body when `device_key_id` has reached its daily cap on
     `feature`, else None."""
     cap = caps[feature]
-    used = await beta_usage_today(conn, feature, now)
+    used = await _device_usage_today(conn, device_key_id, feature, now)
     if used + units <= cap:
         return None
     return {
         "reason": "quota",
         "feature": feature,
-        "plan": "beta",
+        "plan": plan,
         "limit": cap,
         "resets_at": (day_start(now) + dt.timedelta(days=1)).isoformat(),
     }
+
+
+async def beta_quota(
+    conn: AsyncConnection, feature: str, units: int, caps: Dict[str, int], now: dt.datetime
+) -> Optional[Dict[str, Any]]:
+    """The 429 body when the shared beta token has reached its daily cap on
+    `feature`, else None."""
+    return await _device_quota(conn, BETA_DEVICE_KEY, "beta", feature, units, caps, now)
+
+
+async def tooling_quota(
+    conn: AsyncConnection, feature: str, units: int, caps: Dict[str, int], now: dt.datetime
+) -> Optional[Dict[str, Any]]:
+    """Like beta_quota, for the internal tooling token (api #160)."""
+    return await _device_quota(conn, TOOLING_DEVICE_KEY, "tooling", feature, units, caps, now)
 
 
 async def paused(

@@ -43,6 +43,14 @@ from fastapi.responses import JSONResponse
 load_dotenv(pathlib.Path(__file__).with_name(".env"))
 
 TOKEN_ENV_VAR = "BETA_TOKENS"
+# A second, internal-only token for scripts and benchmarks that call the
+# deployed service directly (api #160): STT eval runs and the like. Same
+# comma-separated rotation story as BETA_TOKENS, but never shipped in a
+# build and metered under its own "tooling" plan/account label (ai_auth.py,
+# poc/accounts/budget.py) instead of the shared beta pool, so a bulk eval
+# run neither counts against testers' daily caps nor pollutes their usage
+# rows.
+TOOLING_TOKEN_ENV_VAR = "TOOLING_TOKENS"
 # Shared by every tester, not per person: TestFlight ships one binary, so one
 # token goes to all of them. Ten testers holding a conversation is the load
 # this absorbs, at one request per chat message.
@@ -71,6 +79,26 @@ def beta_tokens() -> List[str]:
     """
     raw = os.environ.get(TOKEN_ENV_VAR, "")
     return [token.strip() for token in raw.split(",") if token.strip()]
+
+
+def _listed_tooling_tokens() -> List[str]:
+    raw = os.environ.get(TOOLING_TOKEN_ENV_VAR, "")
+    return [token.strip() for token in raw.split(",") if token.strip()]
+
+
+def tooling_tokens() -> List[str]:
+    """Same contract as beta_tokens(), for TOOLING_TOKENS, less any value
+    also in BETA_TOKENS: that one ships in every TestFlight build, so it
+    stays a beta token (refused with ACCEPT_BETA_TOKENS off, metered in the
+    beta pool) whichever other list also names it."""
+    beta = set(beta_tokens())
+    return [token for token in _listed_tooling_tokens() if token not in beta]
+
+
+def tooling_tokens_also_beta() -> int:
+    """How many TOOLING_TOKENS values are also in BETA_TOKENS: a count for
+    the startup warning, never the values."""
+    return len(set(_listed_tooling_tokens()) & set(beta_tokens()))
 
 
 class TokenRateLimiter:
