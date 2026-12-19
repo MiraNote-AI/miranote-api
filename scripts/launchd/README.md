@@ -13,7 +13,7 @@ GUI session: it starts at login and launchd restarts it when it dies.
 | `ai.miranote.beta-collections` | photo-collections on 127.0.0.1:8006 | `install_backend_services.sh` |
 | `ai.miranote.beta-healthcheck` | one curl at login that records whether all of the above answer | `install_backend_services.sh` |
 | `ai.miranote.beta-watchdog` | every 2 min, restarts a backend whose `/health` stopped answering | by hand, see below |
-| `ai.miranote.beta-logrotate` | daily at 04:00, rotates every log in `logs/beta` over 10 MB | by hand, see below |
+| `ai.miranote.beta-logrotate` | daily at 04:00, rotates every log in `logs/beta` over 10 MB or holding lines 30 days old, deletes every line before it is 90 days old | by hand, see below |
 
 Every server is wrapped in `caffeinate -s`, so the Mac stays awake (on AC
 power) for as long as any of them runs. The plists are generated from the
@@ -68,6 +68,37 @@ delete that directory to reset them.
 and truncates the original in place. launchd and the hand-started scripts
 both write the logs in append mode, so nothing is restarted. Three
 generations are kept.
+
+Retention (api #161, miranote-web #13's privacy policy): no log line stays
+on disk 90 days (`--purge-days`). The logs' lines carry no reliable date,
+so the script dates each file by the oldest line it can hold, kept as the
+file's mtime:
+
+- The live log: `<log>.rotated-at`, touched when the log is truncated. A
+  log that has lines is also rotated once that is 30 days old
+  (`--max-days`), so the live log holds no line much older than 31 days.
+- A rotated `<log>.N.gz`: its log's `.rotated-at` at the time of the
+  rotation, not the time of the rotation.
+- The first run that sees a log (no `.rotated-at` yet, as on the first run
+  after this was deployed): the log file's birth time. Copy-truncate never
+  makes a new file, so no line in it is older than that. On a host whose
+  logs were never rotated, that first run rotates every log made more than
+  30 days earlier, and at once deletes the copy of every one made more
+  than 88 days earlier, whole: its recent lines too. A `<log>.N.gz` made before
+  this version gets the same date, or 1970 when it is older than the log
+  file. Without a birth time from the system, 1970.
+
+A copy is deleted at the last daily run before its date turns 90 days
+old: at 88 days and 23 hours, since the next run may be 25 hours on over a
+daylight-saving night. So every line is gone before it is 90 days old (a
+line written just after a rotation at 88 to 90 days, later ones younger).
+That holds while the job runs every day: a Mac asleep at 04:00 runs it on
+wake, one that is off skips that day. `--max-days` must be at least two
+less than `--purge-days`.
+
+Counts made from these logs (requests by route, status and day) can still
+be made from the `.gz` copies until they are deleted: a copy leaves out
+only the `/health` access lines that answered 200.
 
 Both run from this checkout and are installed by hand. The flags in the
 plist templates set the limits; edit the template and install again to

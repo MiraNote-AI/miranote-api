@@ -131,7 +131,8 @@ class _Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", 0))
         body = self.rfile.read(length)
-        type(self).seen = {"auth": self.headers.get("Authorization"), "body": body}
+        type(self).seen = {"auth": self.headers.get("Authorization"), "body": body,
+                           "agent": self.headers.get("User-Agent")}
         if self.mode == "slow":
             time.sleep(1.5)
         if self.mode == "401":
@@ -144,6 +145,10 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(200, None)
         else:
             self._send(200, {"text": "hi there", "engine": "x", "duration_s": 1, "latency_s": 0.1})
+
+    def do_GET(self):
+        type(self).seen = {"agent": self.headers.get("User-Agent")}
+        self._send(200, {"status": "ok"})
 
     def _send(self, status, obj):
         data = b"<html>oops</html>" if obj is None else json.dumps(obj).encode()
@@ -176,6 +181,18 @@ def test_client_success_sends_bearer_and_multipart(server):
     assert b'name="hotwords"' in _Handler.seen["body"] and b"MiraNote" in _Handler.seen["body"]
     assert b'name="history"\r\n\r\nearlier text\r\n' in _Handler.seen["body"]
     assert b'name="file"' in _Handler.seen["body"]
+
+
+def test_client_names_itself_instead_of_python_urllib(server):
+    # Cloudflare in front of the tunneled service answers 403 to urllib's
+    # default "Python-urllib/3.x" User-Agent, so every call fell back to
+    # Whisper. Both calls must send the client's own name.
+    url, audio = server
+    funasr_client.transcribe(audio, base_url=url, token="t")
+    assert _Handler.seen["agent"] == funasr_client.USER_AGENT
+    assert funasr_client.health(base_url=url) is True
+    assert _Handler.seen["agent"] == funasr_client.USER_AGENT
+    assert not funasr_client.USER_AGENT.lower().startswith("python")
 
 
 def test_client_bad_token_raises(server):

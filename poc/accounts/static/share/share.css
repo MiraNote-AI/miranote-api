@@ -1,0 +1,30 @@
+:root{--bg:#fff;--fg:#1d1d1f;--muted:#5f5f66;--line:#e2e2e6;--accent:#6b4fd8;--on-accent:#fff;--card:#f6f6f8;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#141416;--fg:#ececf0;--muted:#a3a3ad;--line:#2e2e34;--accent:#a996ff;--on-accent:#141416;--card:#1e1e22}}
+*,*::before,*::after{box-sizing:border-box}
+html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,"PingFang SC","Microsoft YaHei",sans-serif;font-size:17px;line-height:1.5}
+.wrap{max-width:44rem;margin:0 auto;padding-left:16px;padding-right:16px}
+header.site{border-bottom:1px solid var(--line)}
+header.site .wrap{padding-top:14px;padding-bottom:14px}
+.brand{font-weight:600}
+main{padding:24px 0 40px}
+h1{font-size:1.9rem;line-height:1.2;margin:0 0 8px;overflow-wrap:anywhere}
+h2{font-size:1rem;line-height:1.3;margin:10px 0 2px;overflow-wrap:anywhere}
+p{margin:0 0 8px}
+a{color:var(--accent)}
+.cover{display:block;width:100%;max-height:60vh;object-fit:cover;border-radius:12px;margin:0 0 20px;background:var(--card)}
+.invite{font-size:1.1rem}
+.counts,.meta,.voice,.more,.empty{color:var(--muted);font-size:.95rem}
+.actions{display:flex;flex-wrap:wrap;gap:10px;margin:20px 0 28px}
+.button{display:inline-block;padding:10px 18px;border-radius:999px;border:1px solid var(--accent);color:var(--accent);text-decoration:none;font-weight:600}
+.button.primary{background:var(--accent);color:var(--on-accent)}
+.pages{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 14px}
+@media (min-width:600px){.pages{grid-template-columns:repeat(3,minmax(0,1fr))}}
+.snapshot{display:block;width:100%;height:auto;border-radius:8px;background:var(--card);border:1px solid var(--line)}
+.placeholder{aspect-ratio:3/4;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;color:var(--muted);font-size:.85rem}
+.voice{display:flex;align-items:center;gap:4px}
+.voice svg{flex:none}
+.meta span,.voice span span{display:inline-block;overflow-wrap:anywhere}
+.more{margin-top:24px}
+footer.site{border-top:1px solid var(--line);padding:20px 0 32px;font-size:.95rem}
+footer.site a{margin-right:18px}

@@ -639,6 +639,43 @@ PROMPT_CUTOUT_MODES = {
     "hybrid_sam_prebg_vision": _cutout_via_hybrid_prebg_vision,  # DEFAULT: as above, Apple Vision matte instead of rembg (macOS only)
 }
 
+# What a prompted cutout runs when its matte answers that it cannot matte this
+# picture (vision_matte.VisionMatteRejected), most often "no foreground
+# instances": the detectors and SAM on the original photo, with no prebg step
+# and no box to clip to. The caller named the object, so the matte was only
+# ever a hint; without it GroundingDINO and Gemini can still find it (api #167).
+#
+# Not a fallback for the helper being down -- that stays a 503 -- and not a
+# step-down to another matte: nothing here mattes at all, and the response says
+# so in `mode_used` and `fallback`.
+NO_MATTE_FALLBACK_MODE = "hybrid_sam_union"
+
+# A plain /cutout (no prompt) of a picture Vision finds no subject in. 422 and
+# not 503: the helper is fine and the same picture gets the same answer, and the
+# app reads 503 as a spent provider quota. The advice is the prompted cutout,
+# which looks for a named object instead of "whatever stands out".
+NO_SUBJECT_DETAIL = ("nothing in that picture stands out to cut out; "
+                     "name what to cut out, or try a different picture")
+# The same, for the helper's other answers about the picture (it could not load
+# it, or could not hand back its pixel format).
+UNCUTTABLE_DETAIL = "that picture could not be cut out; try a different one"
+
+
+def _log_matte_event(prefix: str, event: str, mode: str, reason: str, **fields) -> None:
+    """One line per matte fallback or failure, for /cutout and /generate.
+
+    Codes and numbers only. Never the prompt -- it is user content -- and never
+    image data; the helper's own text is passed only where it is the helper's
+    (an outage), and repr'd so it cannot forge a line.
+    """
+    extra = "".join(f" {name}={value}" for name, value in fields.items())
+    print(f"[{prefix}] {event} mode={mode} reason={reason}{extra}", flush=True)
+
+
+def _elapsed_ms(started: float) -> int:
+    return round((time.perf_counter() - started) * 1000)
+
+
 # Whole-foreground modes, for a /cutout with no prompt. Unlike the prompted
 # modes these are not a dispatch table -- each is two lines inline in the
 # endpoint -- but naming the valid set here keeps a typo'd `mode` a 400 rather
@@ -653,6 +690,10 @@ AUTO_CUTOUT_MODES = {"vision", "auto"}
 # asks for the generated image and nothing else. Leaving the matte to the phone
 # costs the server a Vision call per image, and gives the app a failure it can
 # handle locally instead of a 503 that discards an image already paid for.
+#
+# Under "vision", a sticker Vision finds no subject in comes back with its
+# background on and its index in the response's `unmatted` -- the same thing
+# the app does with its own pass. Only the helper being down is still a 503.
 STICKER_MATTE_MODES = {"vision", "rembg", "none"}
 
 # Modes that cannot run without the Vision helper. Named or defaulted to, they
@@ -847,14 +888,16 @@ ai_auth.install(
 
 
 def _remove_sticker_bg(raw: bytes, matte: str) -> bytes:
-    """Cut a generated sticker out. Raises VisionMatteUnavailable on failure.
+    """Cut a generated sticker out. Raises VisionMatteUnavailable on failure,
+    or its subclass VisionMatteRejected when Vision answered that it cannot
+    matte this picture (no subject in it); _generate keeps that one unmatted.
 
     There is deliberately no fallback to rembg when Vision fails. The image is
     already generated and paid for, so answering 503 throws that away over a
     background rembg could still have removed -- but a matte the caller cannot
     identify is worse than a failure they can retry, and a quietly-rembg'd
     sticker was indistinguishable from a Vision one in the page it landed on.
-    The discarded generation is the accepted cost.
+    The discarded generation is the accepted cost of a helper outage.
 
     rembg still runs when the caller asks for it by name, and is one config
     edit from being the default again (ROLLING BACK TO REMBG in config.py).
@@ -1037,15 +1080,31 @@ async def _generate(req: GenerateRequest, timings: dict):
         raise
 
     encoded = []
-    for raw in images:
+    unmatted = []
+    for index, raw in enumerate(images):
         if remove_bg:
+            matte_started = time.perf_counter()
             try:
                 # to_thread, not a bare call: background removal is pixel work
                 # off the event loop either way, and rembg (still reachable by
                 # name) is seconds of CPU per image.
                 with _stage(timings, "matte"):
                     processed = await asyncio.to_thread(_remove_sticker_bg, raw, matte)
+            except vision_matte.VisionMatteRejected as e:
+                # Vision answered about this picture -- most often, no subject
+                # in it. The helper is fine and the picture is paid for, so
+                # keep it with its background on and say which one: what the
+                # app's own pass does (api #167). Not a 503, which the app
+                # reads as a spent quota.
+                _log_matte_event("generate", "matte fallback", matte, e.reason,
+                                 image=index, kept="unmatted",
+                                 matte_ms=_elapsed_ms(matte_started))
+                processed = raw
+                unmatted.append(index)
             except vision_matte.VisionMatteUnavailable as e:
+                _log_matte_event("generate", "matte failed", matte, "helper_unavailable",
+                                 status=503, error=repr(str(e)[:160]),
+                                 matte_ms=_elapsed_ms(matte_started))
                 raise HTTPException(status_code=503, detail=str(e))
         else:
             processed = raw
@@ -1057,6 +1116,11 @@ async def _generate(req: GenerateRequest, timings: dict):
         # Reported for "none" too, so a caller can tell "you asked me not to"
         # from "this build does not matte stickers".
         response["matte_used"] = matte
+    if remove_bg:
+        # Indices of the images returned with their background on because
+        # Vision could not matte them (no subject, most often); empty when
+        # every one was cut out.
+        response["unmatted"] = unmatted
     if expanded:
         _generate_status["last_ok_at"] = _now()
     return response
@@ -1096,14 +1160,36 @@ async def cutout_image(
                 status_code=400,
                 detail=f"unknown mode '{chosen}'; valid: {list(PROMPT_CUTOUT_MODES)}",
             )
+        used = chosen
+        fallback = None
         try:
-            processed, bbox, extras = await PROMPT_CUTOUT_MODES[chosen](raw, prompt, timings)
-            used = chosen
+            try:
+                processed, bbox, extras = await PROMPT_CUTOUT_MODES[chosen](raw, prompt, timings)
+            except vision_matte.VisionMatteRejected as e:
+                # The matte answered that it cannot matte this picture -- most
+                # often Vision found no foreground. The helper is fine and the
+                # caller named the object, so look for it without the matte:
+                # see NO_MATTE_FALLBACK_MODE.
+                fallback = {"from": chosen, "reason": e.reason}
+                used = NO_MATTE_FALLBACK_MODE
+                _log_matte_event("cutout", "fallback", chosen, e.reason,
+                                 to=used, elapsed_ms=_elapsed_ms(request_start))
+                processed, bbox, extras = await _cutout_via_hybrid_sam(raw, prompt, timings)
         except _NotFound as e:
+            # str(e) carries the prompt: it goes back to the caller who sent
+            # it, never to the log.
+            _log_matte_event("cutout", "failed", used, "not_found", status=404,
+                             **({"fallback_from": chosen} if fallback else {}),
+                             elapsed_ms=_elapsed_ms(request_start))
             raise HTTPException(status_code=404, detail=str(e))
         except vision_matte.VisionMatteUnavailable as e:
             # A Vision mode never silently becomes a rembg one, so say what broke
             # instead of letting a bare 500 look like a bug in the cutout itself.
+            # Only an outage reaches here; an answer about the picture is
+            # handled above.
+            _log_matte_event("cutout", "failed", used, "helper_unavailable", status=503,
+                             error=repr(str(e)[:160]),
+                             elapsed_ms=_elapsed_ms(request_start))
             raise HTTPException(status_code=503, detail=str(e))
         with _stage(timings, "encode"):
             encoded = base64.b64encode(processed).decode()
@@ -1117,6 +1203,10 @@ async def cutout_image(
             # happen here, outside the mode function that builds `extras`.
             "timings": timings,
         }
+        if fallback:
+            # The mode asked for (or defaulted to) and why it did not run as
+            # such; `mode_used` is what did.
+            response["fallback"] = fallback
         if extras:
             response.update(extras)
         return response
@@ -1134,7 +1224,19 @@ async def cutout_image(
     if chosen == "vision":
         try:
             processed = await asyncio.to_thread(vision_matte.remove_background, raw)
+        except vision_matte.VisionMatteRejected as e:
+            # Nothing to fall back to without a prompt: the whole foreground
+            # was the request. Say so plainly instead of a 503 (api #167).
+            _log_matte_event("cutout", "failed", chosen, e.reason, status=422,
+                             elapsed_ms=_elapsed_ms(request_start))
+            detail = (NO_SUBJECT_DETAIL
+                      if isinstance(e, vision_matte.VisionMatteNoSubject)
+                      else UNCUTTABLE_DETAIL)
+            raise HTTPException(status_code=422, detail=detail)
         except vision_matte.VisionMatteUnavailable as e:
+            _log_matte_event("cutout", "failed", chosen, "helper_unavailable", status=503,
+                             error=repr(str(e)[:160]),
+                             elapsed_ms=_elapsed_ms(request_start))
             raise HTTPException(status_code=503, detail=str(e))
     else:
         processed = await asyncio.to_thread(_rembg_matte, raw)

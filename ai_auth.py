@@ -8,10 +8,15 @@ Replaces beta_auth.install on every AI service. A request carries
   call), then
   a metered route reserves one unit with the accounts service before the
   handler runs and settles it after: `ok` on a 2xx answer, `failed` (not
-  charged) on anything else. The settle itself runs after the response is
-  sent, not before (api #123, #112 follow-up: see `_attach_settle`),
-  so a slow or unreachable accounts service never delays or fails the
-  caller's answer. Any other route (whisper-engine transcription,
+  charged) on anything else. An `ok` settle runs after the response is
+  sent, in the background (api #123, #112 follow-up: see `_attach_settle`),
+  so a slow or unreachable accounts service never delays or fails a
+  successful answer. A `failed` settle runs synchronously, bounded by
+  ACCOUNTS_TIMEOUT_SECONDS, before the error answer returns (api #156,
+  #150 review follow-up), so a same-id retry sent right after is never
+  turned away as a duplicate of a still-pending row; settle() never
+  raises, so it can only delay that answer, never fail it. Any other
+  route (whisper-engine transcription,
   local-only /cutout, ...) asks the accounts service whether the user still
   exists (/usage/user, one primary-key read), so a deleted account is cut
   off at once there too (design 3.2, 6.1); or
@@ -330,41 +335,29 @@ def _reason(response: httpx.Response) -> Optional[str]:
         return None
 
 
-# api #123 (#112 follow-up): settles run after the response is sent, not
-# before it, so a slow or unreachable accounts service never adds its own
-# latency to the caller's answer.
+# api #123 (#112 follow-up): an `ok` settle runs after the response is
+# sent, not before it, so a slow or unreachable accounts service never
+# adds its own latency to a successful call's answer.
 #
-# The normal path (`_attach_settle`) hangs settle off the response itself
-# as a Starlette BackgroundTask: Response.__call__ sends the body, then
-# awaits `.background`, inside the same request's ASGI call -- so it
-# always runs to completion before that call returns, in production and
-# under a plain `TestClient(app)` alike. It reaches settle() through
-# anyio's run_in_threadpool, not the asyncio default executor reserve,
-# user_exists and verify_access_token share.
+# `_attach_settle` hangs it off the response itself as a Starlette
+# BackgroundTask: Response.__call__ sends the body, then awaits
+# `.background`, inside the same request's ASGI call -- so it always runs
+# to completion before that call returns, in production and under a plain
+# `TestClient(app)` alike. It reaches settle() through anyio's
+# run_in_threadpool, not the asyncio default executor reserve, user_exists
+# and verify_access_token share.
 #
-# The rare path where the handler raised an uncaught exception has no
-# response to hang a background task off, so it falls back to
-# `_settle_in_background`, firing settle() as its own asyncio task through
-# asyncio.to_thread -- the event loop's default executor (the same bounded
-# ThreadPoolExecutor, min(32, os.cpu_count() + 4) workers in CPython, that
-# reserve/user_exists/verify_access_token use). That task's lifetime is
-# tied to the event loop staying up, which a real, long-running service's
-# one event loop always does; a test harness exercising this path needs a
-# persistent TestClient portal (`with TestClient(app) as c:`) for the same
-# reason -- see tests/test_ai_auth.py's `client` fixture.
-#
-# Either way settle() never raises, so a settle that never lands just
-# leaves its row pending (see settle()'s docstring) rather than failing or
-# crashing the task.
-_background_settles: set = set()
-
-
-def _settle_in_background(ticket: "Ticket", ok: bool) -> None:
-    task = asyncio.create_task(asyncio.to_thread(ticket.settle, ok))
-    _background_settles.add(task)
-    task.add_done_callback(_background_settles.discard)
-
-
+# api #156 (#150 review follow-up): a `failed` settle -- whether the
+# handler answered a non-2xx response or raised an uncaught exception --
+# runs synchronously (`await asyncio.to_thread(ticket.settle, False)`)
+# before the gate's own response, or its re-raised exception, returns,
+# bounded by ACCOUNTS_TIMEOUT_SECONDS through the same httpx client
+# reserve uses. Without this, a same-id retry sent right after the caller
+# sees the failure could still find the row `pending` and get 409
+# duplicate_request instead of running again, and the pending row would
+# count toward the cap a moment longer than it should. settle() never
+# raises (see its docstring), so this can only delay a failed answer,
+# never replace it with a different one.
 def _attach_settle(response, ticket: "Ticket", ok: bool) -> None:
     task = BackgroundTask(ticket.settle, ok)
     if response.background is not None:
@@ -384,9 +377,9 @@ def settle(request_id: uuid.UUID, feature: str, ok: bool) -> None:
         with _client() as client:
             response = client.post("/usage/settle", headers=_internal_headers(), json=body)
         if response.status_code != 200:
-            log.warning("settle answered %s", response.status_code)
+            log.warning("settle answered %s for request %s", response.status_code, request_id)
     except (httpx.HTTPError, AccountsUnavailable) as exc:
-        log.warning("settle failed: %s", type(exc).__name__)
+        log.warning("settle failed: %s for request %s", type(exc).__name__, request_id)
 
 
 @dataclass(frozen=True)
@@ -444,11 +437,14 @@ async def _serve_metered(request, call_next, request_id: uuid.UUID, feature: str
     try:
         response = await call_next(request)
     except Exception:
-        _settle_in_background(ticket, False)
+        await asyncio.to_thread(ticket.settle, False)
         raise
     ok = 200 <= response.status_code < 300
-    if not (ok and ticket.taken):
-        _attach_settle(response, ticket, ok)
+    if ok:
+        if not ticket.taken:
+            _attach_settle(response, ticket, True)
+    else:
+        await asyncio.to_thread(ticket.settle, False)
     return response
 
 

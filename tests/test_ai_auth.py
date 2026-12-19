@@ -218,6 +218,23 @@ def test_a_retry_of_a_failed_request_runs_again(client, fake):
     assert fake.statuses("expand") == ["ok"]
 
 
+def test_a_retry_right_after_a_crash_runs_again_without_waiting(client, fake):
+    """api #156 (#150 review): on dev's code the handler-raised path settles
+    `failed` with `asyncio.create_task`, a detached task the request's own
+    flow never awaits, so an immediate same-id retry can still find the row
+    `pending` and get 409 instead of running again -- the window the review
+    measured with a socket probe. `settle_delay` makes that race
+    deterministic here (the persistent-portal `client` fixture keeps the
+    event loop, and that task, alive across both calls). On this branch the
+    handler-raised path awaits settle() itself before the error response
+    returns, so the row is never `pending` by the time the caller retries,
+    with no wait_for_settle needed."""
+    fake.settle_delay = 0.2
+    headers = fake.headers()
+    assert client.post("/expand", params={"crash": True}, headers=headers).status_code == 500
+    assert client.post("/expand", headers=headers).status_code == 200
+
+
 def test_unmetered_route_takes_a_user_token_without_a_reserve(client, fake):
     assert client.post("/free", headers=fake.headers()).status_code == 200
     assert fake.rows == {}

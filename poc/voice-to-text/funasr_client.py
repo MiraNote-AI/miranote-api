@@ -27,6 +27,11 @@ Wire contract (see poc/stt-funasr/service.py):
 
 Stdlib only, like yanyi_client.py. The service decodes any container itself,
 so the recording is sent as it arrived.
+
+Every call names this client in User-Agent. Behind a Cloudflare tunnel
+(beta-stt.miranote.app), urllib's default "Python-urllib/3.x" is answered
+403 before the request reaches the service, so every call would fall back to
+Whisper.
 """
 from __future__ import annotations
 
@@ -36,6 +41,9 @@ import urllib.error
 import urllib.request
 import uuid
 from typing import Any, Dict, Iterable, Optional
+
+
+USER_AGENT = "MiraNote-voice-to-text/1.0"
 
 
 class FunAsrError(Exception):
@@ -89,7 +97,8 @@ def transcribe(
         base_url.rstrip("/") + "/transcribe",
         data=body,
         method="POST",
-        headers={"Authorization": f"Bearer {token}", "Content-Type": content_type},
+        headers={"Authorization": f"Bearer {token}", "Content-Type": content_type,
+                 "User-Agent": USER_AGENT},
     )
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -119,5 +128,6 @@ def transcribe(
 
 def health(*, base_url: str, timeout: float = 5.0) -> bool:
     """True when the service answers /health with status ok."""
-    with urllib.request.urlopen(base_url.rstrip("/") + "/health", timeout=timeout) as response:
+    request = urllib.request.Request(base_url.rstrip("/") + "/health", headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         return json.loads(response.read().decode("utf-8")).get("status") == "ok"

@@ -86,9 +86,9 @@ _DEFAULT_BETA_CAPS = {
     "expand": 500,
     "image_generate": 50,
     "image_edit": 50,
-    "photo_push": 20,
+    "photo_push": 50,
     "mood": 1000,
-    "describe": 500,
+    "describe": 200,
     "collections_round": 100,
     "transcribe": 300,
 }
