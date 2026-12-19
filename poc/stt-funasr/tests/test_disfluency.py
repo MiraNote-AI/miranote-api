@@ -96,3 +96,14 @@ def test_only_dashed_fragments_and_stutters_go(text, expected):
 ])
 def test_a_run_of_one_word_does_not_depend_on_its_length(text, expected):
     assert clean(text) == expected
+
+
+# A number before a spaced dash is a range, not a cut-off word: "10" is a
+# prefix of "100", so "from 10 - 100 people" came out "from 100 people".
+@pytest.mark.parametrize("text", [
+    "from 10 - 100 people",
+    "from 10 – 100 people",                          # en dash
+    "pages 1 - 12 today",
+])
+def test_a_number_range_is_not_a_cut_off_word(text):
+    assert clean(text) == text

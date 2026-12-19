@@ -120,10 +120,11 @@ def _run_length(us, keep, j):
 
 
 def _cut_fragment(us, i, j):
-    """English word cut off with a dash, then said in full: "pro- program"."""
+    """English word cut off with a dash, then said in full: "pro- program".
+    Letters only: "10 - 100" is a range, and dropping the 10 changes it."""
     head, full = us[i][1], us[j][1]
     between = "".join(u for u, _ in us[i + 1:j])
-    return (head.isascii() and full.startswith(head) and len(head) < len(full)
+    return (head.isascii() and head.isalpha() and full.startswith(head) and len(head) < len(full)
             and re.match(r"\s*[-\u2013\u2014]+\s", between) is not None)
 
 
