@@ -433,13 +433,20 @@ both, or neither.
 
 Api #160, in `budget.py`. A second bearer token (`TOOLING_TOKENS` in the
 repo root `.env`, next to `BETA_TOKENS`) for scripts and benchmarks that
-call the deployed service directly -- the STT eval scripts under
-`poc/stt-funasr`, and any other script that calls `/transcribe` or another
-AI route over the network, must use it instead of the shared beta token
-(api #158: a bulk eval run against the beta token would exhaust its daily
-cap for every tester, and pollute tester usage metrics). An eval script
-reads its token from `MIRANOTE_TOOLING_TOKEN` and fails loudly if it is
-unset; it must never fall back to a beta token.
+call the deployed AI services directly: any script that calls
+voice-to-text's `/transcribe` or another AI route over the network (the
+2026-12-09 eval run sent about 2,750 `/transcribe` calls) must use it
+instead of the shared beta token (api #160: a bulk run against the beta
+token would exhaust its daily cap for every tester, and pollute tester
+usage metrics). Such a script reads its token from an environment variable
+(`MIRANOTE_TOOLING_TOKEN` by convention) and fails loudly if it is unset;
+it must never fall back to a beta token. A value also in `BETA_TOKENS` is
+served as a beta token, and startup warns.
+
+The stt-funasr benchmarks (`poc/stt-funasr/bench.py`, `ctx_eval.py`) are
+not such scripts: they call an stt-funasr instance's own `/transcribe`
+with its `STT_FUNASR_TOKEN`, which this gate never sees, and they read
+fields voice-to-text does not answer.
 
 Metered under the same `METER_BETA_TOKENS` switch as the beta token: off
 (the default), a tooling call goes straight to the handler like a beta

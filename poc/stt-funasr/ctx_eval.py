@@ -12,12 +12,16 @@ service's shared list), and user (user context ahead of the defaults, exactly
 what voice-to-text sends). No audio or reference text is written to the repo;
 results go to --out.
 
---url defaults to the local stt-funasr service, gated by its own
-STT_FUNASR_TOKEN (service.py). Pointed at the deployed MiraNote service
-instead, pass --token-env MIRANOTE_TOOLING_TOKEN and export that token
-(poc/accounts/README.md, Tooling daily caps; api #160) -- never the
-TestFlight beta token: a bulk run against it would exhaust the shared
-daily cap for every tester.
+--url and --token-env default to the local stt-funasr service and its own
+STT_FUNASR_TOKEN (service.py); the token comes from that environment
+variable only, never from the TestFlight beta token. This script speaks
+stt-funasr's /transcribe (use_default_hotwords and hotwords in, text out),
+not MiraNote's voice-to-text route, whose answer has no `text`: the tooling
+token (TOOLING_TOKENS, api #160) is for scripts that call that route, not
+for this one. Since 2026-12-18 the beta's dictation runs on the stt-funasr
+instance behind https://beta-stt.miranote.app, so a run against that
+instance -- through the tunnel or on its own host -- competes with
+testers' calls.
 """
 import argparse
 import collections
@@ -101,10 +105,9 @@ def token(env_var: str) -> str:
     value = os.environ.get(env_var)
     if not value:
         raise SystemExit(
-            f"{env_var} is not set. Pointed at the deployed service, not the local "
-            "stt-funasr instance? Pass --token-env MIRANOTE_TOOLING_TOKEN and export "
-            "that token (poc/accounts/README.md, Tooling daily caps) -- never the "
-            "TestFlight beta token."
+            f"{env_var} is not set: export the bearer token of the stt-funasr "
+            "instance at --url (STT_FUNASR_TOKEN for a local one, service.py). "
+            "Never the TestFlight beta token."
         )
     return value
 

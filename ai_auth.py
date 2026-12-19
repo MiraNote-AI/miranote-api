@@ -31,7 +31,7 @@ Replaces beta_auth.install on every AI service. A request carries
   Attest lands: design 6.5); or
 - the internal tooling token (beta_auth.TOOLING_TOKENS, api #160): for
   scripts and benchmarks that call the deployed service directly instead of
-  through a build, e.g. the STT eval scripts under poc/stt-funasr. Always
+  through a build, e.g. an STT eval run against /transcribe. Always
   accepted, independent of ACCEPT_BETA_TOKENS, and metered under the same
   METER_BETA_TOKENS switch as the beta token: off, straight to the handler,
   same as a beta call; on, reserved and settled through the same
