@@ -7,6 +7,17 @@ The corpus (clips, references) is not in this repo; --eval-dir points at the
 extracted stt-eval folder, whose score.py supplies the error-rate tokenizer so
 numbers stay comparable with its REPORT.md. Runs each clip twice, without and
 with the default hotwords, and prints MER/CER/WER per bucket plus latency.
+
+--url and --token-env default to the local stt-funasr service and its own
+STT_FUNASR_TOKEN (service.py); the token comes from that environment
+variable only, never from the TestFlight beta token. This script speaks
+stt-funasr's /transcribe (use_default_hotwords in; text, latency_s and
+duration_s out), not MiraNote's voice-to-text route, whose answer has none
+of those: the tooling token (TOOLING_TOKENS, api #160) is for scripts that
+call that route, not for this one. Since 2026-12-18 the beta's dictation
+runs on the stt-funasr instance behind https://beta-stt.miranote.app, so a
+run against that instance -- through the tunnel or on its own host --
+competes with testers' calls.
 """
 import argparse
 import importlib.util
@@ -39,6 +50,17 @@ def pct(values, q):
     return values[min(len(values) - 1, int(round(q * (len(values) - 1))))]
 
 
+def token(env_var: str) -> str:
+    value = os.environ.get(env_var)
+    if not value:
+        raise SystemExit(
+            f"{env_var} is not set: export the bearer token of the stt-funasr "
+            "instance at --url (STT_FUNASR_TOKEN for a local one, service.py). "
+            "Never the TestFlight beta token."
+        )
+    return value
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--eval-dir", required=True)
@@ -50,7 +72,7 @@ def main():
     eval_dir = Path(args.eval_dir)
     score = load_score(eval_dir)
     rows = manifest(eval_dir)
-    headers = {"Authorization": f"Bearer {os.environ[args.token_env]}"}
+    headers = {"Authorization": f"Bearer {token(args.token_env)}"}
     out_dir = Path(args.out)
     out_dir.mkdir(exist_ok=True)
 

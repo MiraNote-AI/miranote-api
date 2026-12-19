@@ -14,11 +14,13 @@ runs again only when its row failed; a pending or ok one answers 409
 duplicate_request without a model call (design 6.1). A feature over its
 daily cost budget answers 503 service_paused for everyone (budget.py).
 
-reserve_beta is the same contract for the shared beta token (api #41):
-no user to lock or check, and a flat daily request cap per route
-(budget.BETA_DEVICE_KEY) instead of a signed-in user's plan cap. Its rows
-land in the same ledger, so the daily cost budget above counts beta spend
-too.
+reserve_beta is the same contract for the shared beta token (api #41) and
+the internal tooling token (api #160, `account: "tooling"`): no user to
+lock or check, and a flat daily request cap per route, per account
+(budget.BETA_DEVICE_KEY / budget.TOOLING_DEVICE_KEY) instead of a signed-in
+user's plan cap. Each account's rows land in the same ledger under its own
+device key, so the daily cost budget above counts their spend too, and a
+tooling eval run never counts against, or appears in, the beta pool.
 
 The internal routes take `X-Internal-Secret` (ACCOUNTS_INTERNAL_SECRET) and
 are never reachable through the Cloudflare tunnel: the tunnel's ingress
@@ -89,6 +91,9 @@ class ReserveBetaRequest(BaseModel):
     units: int = Field(1, ge=1, le=10)
     model: str = Field("", max_length=200)
     cost_usd: Decimal = Field(Decimal(0), ge=0)
+    # "beta" (TestFlight's shared token) or "tooling" (api #160: internal
+    # scripts). Picks the device key, daily cap and plan label below.
+    account: Literal["beta", "tooling"] = "beta"
 
 
 class UserRequest(BaseModel):
@@ -181,28 +186,35 @@ async def reserve(body: ReserveRequest, request: Request):
 
 @router.post("/usage/reserve_beta", dependencies=[Depends(internal_caller)])
 async def reserve_beta(body: ReserveBetaRequest, request: Request):
-    """Like /usage/reserve, for the shared beta token: no user_id, so no
-    row to lock, and a flat daily cap per route (budget.beta_quota)
-    instead of a plan's rolling one -- there is no user to carry a plan."""
+    """Like /usage/reserve, for the shared beta token or the tooling token
+    (body.account): no user_id, so no row to lock, and a flat daily cap per
+    route, per account (budget.beta_quota / budget.tooling_quota) instead
+    of a plan's rolling one -- there is no user to carry a plan."""
     if body.feature not in quotas.METERED_FEATURES:
         raise HTTPException(400, detail="unknown feature")
     now = _now()
+    if body.account == "beta":
+        device_key_id, caps, quota_fn = budget.BETA_DEVICE_KEY, request.app.state.beta_caps, budget.beta_quota
+    else:
+        device_key_id, caps, quota_fn = budget.TOOLING_DEVICE_KEY, request.app.state.tooling_caps, budget.tooling_quota
     async with request.app.state.engine.begin() as conn:
-        # Every beta caller shares one counter per feature (no user row to
-        # lock): serialize on (beta, feature) so parallel calls cannot all
-        # pass the quota check before any insert commits. Taken before the
-        # duplicate check too, as reserve takes the user's row lock first:
-        # parallel retries of one failed id would otherwise all see it
-        # failed and each run again on the one row. Transaction-scoped, so
-        # it is released at commit/rollback and is safe under a
-        # transaction-mode pooler (db.py).
-        await conn.execute(select(func.pg_advisory_xact_lock(func.hashtext("beta"), func.hashtext(body.feature))))
+        # Every caller of one account shares one counter per feature (no
+        # user row to lock): serialize on (account, feature) so parallel
+        # calls cannot all pass the quota check before any insert commits.
+        # Taken before the duplicate check too, as reserve takes the user's
+        # row lock first: parallel retries of one failed id would otherwise
+        # all see it failed and each run again on the one row.
+        # Transaction-scoped, so it is released at commit/rollback and is
+        # safe under a transaction-mode pooler (db.py).
+        await conn.execute(
+            select(func.pg_advisory_xact_lock(func.hashtext(body.account), func.hashtext(body.feature)))
+        )
 
         existing = (
             await conn.execute(select(ai_usage).where(ai_usage.c.request_id == body.request_id))
         ).one_or_none()
         if existing is not None:
-            if existing.device_key_id != budget.BETA_DEVICE_KEY or existing.feature != body.feature:
+            if existing.device_key_id != device_key_id or existing.feature != body.feature:
                 return JSONResponse({"reason": "request_id_conflict"}, status_code=409)
             if existing.status != "failed":
                 return JSONResponse({"reason": "duplicate_request"}, status_code=409)
@@ -211,9 +223,9 @@ async def reserve_beta(body: ReserveBetaRequest, request: Request):
         if paused is not None:
             return JSONResponse(paused, status_code=503)
 
-        quota = await budget.beta_quota(conn, body.feature, body.units, request.app.state.beta_caps, now)
+        quota = await quota_fn(conn, body.feature, body.units, caps, now)
         if quota is not None:
-            log.info("beta quota reached", extra={"feature": body.feature})
+            log.info("{} quota reached".format(body.account), extra={"feature": body.feature})
             return JSONResponse(quota, status_code=429)
 
         row = dict(
@@ -223,7 +235,7 @@ async def reserve_beta(body: ReserveBetaRequest, request: Request):
             status="pending",
             cost_usd=body.cost_usd,
             created_at=now,
-            device_key_id=budget.BETA_DEVICE_KEY,
+            device_key_id=device_key_id,
         )
         if existing is not None:
             # A failed request retried with the same id: charge it afresh.
@@ -239,7 +251,7 @@ async def reserve_beta(body: ReserveBetaRequest, request: Request):
             ).scalar_one_or_none()
             if inserted is None:
                 return JSONResponse({"reason": "request_id_conflict"}, status_code=409)
-    return {"request_id": str(body.request_id), "plan": "beta"}
+    return {"request_id": str(body.request_id), "plan": body.account}
 
 
 @router.post("/usage/user", dependencies=[Depends(internal_caller)])
