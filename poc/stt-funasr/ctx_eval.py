@@ -1,6 +1,6 @@
 r"""Leave-one-out eval of per-user context against the running service.
 
-    .venv\Scripts\python.exe ctx_eval.py --eval-dir D:\...\stt-eval --out D:\...\ctx_eval
+    .venv/bin/python3 ctx_eval.py --eval-dir "$STT_EVAL_DIR" --out ctx_eval
 
 For each clip the "user's journal" is the reference transcripts of the OTHER
 clips from the same source (real clips for real, synthetic mix clips for

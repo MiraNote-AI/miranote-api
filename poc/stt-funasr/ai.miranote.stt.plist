@@ -3,7 +3,7 @@
 <plist version="1.0">
 <dict>
     <key>Label</key>
-    <string>com.jiachen.miranote-stt-funasr</string>
+    <string>ai.miranote.stt</string>
 
     <key>ProgramArguments</key>
     <array>

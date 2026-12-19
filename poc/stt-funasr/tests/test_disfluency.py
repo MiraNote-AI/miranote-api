@@ -57,3 +57,53 @@ def test_repeated_terms_stay():
     assert clean(mug + COMMA + mug + WO) == mug + WO
     assert clean(mug + COMMA + mug + WO, terms=[mug]) == mug + COMMA + mug + WO
     assert clean("I I went") == "I went"                    # all-English text still collapses
+
+
+# The #155 review's examples: repeats that are words or said on purpose.
+@pytest.mark.parametrize("text", [
+    "研究研究",              # yan2jiu1yan2jiu1 "look into it"
+    "一个一个",              # yi1ge4yi1ge4 "one by one"
+    "she had had enough",
+    "I know that that works",
+    "bye bye",
+    "no no no",
+    "对，对，对",        # dui4, dui4, dui4 "right, right, right"
+])
+def test_meaningful_repeats_stay(text):
+    assert clean(text) == text
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("I need a pro- program", "I need a program"),
+    ("no no I went", "no I went"),                     # two "no": a stutter
+    ("it is re-read twice", "it is re-read twice"),   # a word, not a fragment
+    ("give me an answer", "give me an answer"),
+])
+def test_only_dashed_fragments_and_stutters_go(text, expected):
+    assert clean(text) == expected
+
+
+# Said four times, the 2-unit pass matched "no no" against "no no" before the
+# 1-unit rule saw the run, and "no no no no" came out as "no". A run of one
+# unit is now decided by the 1-unit rule, however long it is.
+@pytest.mark.parametrize("text, expected", [
+    ("no no no no", "no no no no"),
+    ("yes yes yes yes yes yes", "yes yes yes yes yes yes"),
+    ("对，对，对，对",          # dui4 x4, with commas
+     "对，对，对，对"),
+    ("I I I I went", "I went"),                               # a stutter still goes
+    (WO + COMMA + WO + COMMA + WO + COMMA + WO + JUE + DE, WO + JUE + DE),
+])
+def test_a_run_of_one_word_does_not_depend_on_its_length(text, expected):
+    assert clean(text) == expected
+
+
+# A number before a spaced dash is a range, not a cut-off word: "10" is a
+# prefix of "100", so "from 10 - 100 people" came out "from 100 people".
+@pytest.mark.parametrize("text", [
+    "from 10 - 100 people",
+    "from 10 – 100 people",                          # en dash
+    "pages 1 - 12 today",
+])
+def test_a_number_range_is_not_a_cut_off_word(text):
+    assert clean(text) == text

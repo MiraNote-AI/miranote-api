@@ -23,6 +23,10 @@ design in `debug/stt-eval/CLOSE_LOOP.md`), ported, not re-derived:
 4. Gate (`gate.py`): h1 may change h0 only by replacing a span of at most 6
    tokens with one that sounds alike (phone distance <= 0.7). Anything else
    h1 changed -- the context model rewriting what was said -- is dropped.
+   A replacement that sounds alike but says something else is dropped too:
+   one that adds or removes a negation (n't, not, no, never; bu4, mei2...),
+   changes a number (digits or number words, either language) or a pronoun
+   (he -> she), or changes only Chinese tones (mai3 "buy" -> mai4 "sell").
 
    Clips under 1.5 s skip steps 3-4 and keep h0. An empty context (no
    retrieved terms, no history) also keeps h0 without a second decode.
@@ -30,12 +34,16 @@ design in `debug/stt-eval/CLOSE_LOOP.md`), ported, not re-derived:
    `clean` -- `text` stays the step-4 transcript: pure fillers (en4, e4, a4, um, uh
    and close variants; e2 only as a standalone token) are removed, and an
    immediate repeat of 1-3 tokens ("wo3, wo3 jue2de" / "I I went") keeps
-   only the last copy. Same rules as the eval's `--clean` scoring view
-   (`loop2/score2.py`), except a single Chinese character doubled with
-   nothing between (gang1gang1, ma1ma1, ling2ling2) is a word and is kept,
-   and a repeat holding a term (a request hotword, or an English word inside
-   Chinese text: "AI mode, AI mode") is kept, since speakers repeat terms on
-   purpose. Discourse words (na4ge, zhe4ge, jiu4shi4) are never touched.
+   only the last copy; so does an English word cut off with a dash and
+   restarted ("pro- program"). Same rules as the eval's `--clean` scoring
+   view (`loop2/score2.py`), except repeats that are words or said on
+   purpose are kept: one or two Chinese characters doubled with nothing
+   between (gang1gang1, ma1ma1, ling2ling2; yan2jiu1yan2jiu1,
+   yi1ge4yi1ge4), "had had", "that that", "bye bye", an interjection said
+   three or more times ("no no no", "dui4, dui4, dui4"), and a repeat
+   holding a term (a request hotword, or an English word inside Chinese
+   text: "AI mode, AI mode"). Discourse words (na4ge, zhe4ge, jiu4shi4) are
+   never touched.
 
 There is no LLM pass in this service. K, the threshold, the gate and the
 cleanup rules are not to be changed here without a new measurement in that
@@ -74,10 +82,15 @@ Response: `{"text", "clean", "engine", "duration_s", "latency_s",
 
 Errors carry a machine-readable `detail` (`invalid_token` 401,
 `audio_too_small` 422, `undecodable_audio` 422, `audio_too_large` 413,
-`transcribe_failed` 500).
+`audio_too_long` 413 above `STT_FUNASR_MAX_SECONDS`, `transcribe_failed`
+500), except busy: when the model stays taken for
+`STT_FUNASR_QUEUE_TIMEOUT` seconds the answer is 503 `{"error": "busy"}`,
+so the request is not decoded after the caller has given up. voice-to-text
+falls back to Whisper on any of these.
 
-Default hotwords live in `hotwords.json` (ASCII file, non-ASCII words are
-`\uXXXX` escapes so the repo stays CJK-free). They are the retrieval
+Default hotwords live in `hotwords.json`: product terms only (MiraNote,
+Mira, TestFlight); anything user-specific comes with the request. The file
+is ASCII; a non-ASCII word goes in as a `\uXXXX` escape. These are the retrieval
 candidates only when a request has no hotwords of its own. Point
 `STT_FUNASR_HOTWORDS_FILE` at another file to override.
 
@@ -121,6 +134,8 @@ The first start downloads about 4 GB of weights (cached under
 | `STT_FUNASR_RETRIEVAL_K` | 20 | loop2 |
 | `STT_FUNASR_RETRIEVAL_THRESHOLD` | 0.3 | loop2 |
 | `STT_FUNASR_MAX_BYTES` | 32 MiB | upload ceiling |
+| `STT_FUNASR_MAX_SECONDS` | 180 | longest audio accepted; longer answers 413 before the decode |
+| `STT_FUNASR_QUEUE_TIMEOUT` | 20 | seconds a request waits for the model before 503 busy; keep it below voice-to-text's `STT_FUNASR_TIMEOUT` (25) |
 | `FFMPEG_BIN` | bundled imageio-ffmpeg | |
 
 ## Run by hand
@@ -139,16 +154,18 @@ once at startup and stays warm.
 ./uninstall_service.sh     # stop and remove
 ```
 
-`com.jiachen.miranote-stt-funasr.plist` follows this Mac's other personal
-launchd agents (`~/Library/LaunchAgents/com.jiachen.*.plist`): starts at
-login, restarts on crash or `kill`, logs to `service.log` in this directory.
+`ai.miranote.stt.plist` is a launchd user agent: starts at login, restarts
+on crash or `kill`, logs to `service.log` in this directory. An install
+from before the rename runs under the label `com.jiachen.miranote-stt-funasr`;
+remove it first (`launchctl bootout gui/$(id -u)/com.jiachen.miranote-stt-funasr`
+and delete its plist in `~/Library/LaunchAgents`), since both bind port 8790.
 `install_service.sh` checks for `.venv` and `.env` first and fills in the
 absolute paths before copying the plist into `~/Library/LaunchAgents`.
 
 ```bash
-launchctl print gui/$(id -u)/com.jiachen.miranote-stt-funasr   # status
-tail -f service.log                                            # logs
-curl http://127.0.0.1:8790/health                               # health
+launchctl print gui/$(id -u)/ai.miranote.stt   # status
+tail -f service.log                             # logs
+curl http://127.0.0.1:8790/health               # health
 ```
 
 Killing the process (`kill <pid>`) is restarted by launchd (`KeepAlive`).

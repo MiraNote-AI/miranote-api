@@ -1,6 +1,6 @@
 """Benchmark the running service over HTTP against the stt-eval corpus.
 
-    .venv\Scripts\python.exe bench.py --eval-dir D:\dev\jobs\...\stt-eval \
+    .venv/bin/python3 bench.py --eval-dir "$STT_EVAL_DIR" \
         --url http://127.0.0.1:8790 --token-env STT_FUNASR_TOKEN
 
 The corpus (clips, references) is not in this repo; --eval-dir points at the

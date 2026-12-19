@@ -146,3 +146,40 @@ def test_startup_checks_phonetics_then_loads_the_model(monkeypatch):
     monkeypatch.setattr(svc, "load_models", lambda: calls.append("model") or ("cpu", object()))
     asyncio.run(_start_and_stop())
     assert calls == ["phonetics", "model"]
+
+
+@pytest.fixture
+def post_audio(monkeypatch, fake_asr):
+    """POST /transcribe with the decode to wav faked: `seconds` of silence."""
+    from fastapi.testclient import TestClient
+
+    fake_asr("hello there", "hello there")
+    monkeypatch.setattr(svc, "TOKEN", "t")
+    monkeypatch.setattr(svc, "to_wav16k", lambda src, dst: None)
+
+    def post(seconds):
+        monkeypatch.setattr(svc, "read_wav",
+                            lambda path: np.zeros(int(seconds * 16000), dtype=np.float32))
+        return TestClient(svc.app).post(
+            "/transcribe", headers={"Authorization": "Bearer t"},
+            files={"file": ("a.m4a", b"x" * 1024)}, data={"use_default_hotwords": "false"})
+    return post
+
+
+def test_a_busy_model_answers_503_after_the_queue_timeout(post_audio, monkeypatch):
+    monkeypatch.setattr(svc, "QUEUE_TIMEOUT", 0.05)
+    assert post_audio(2.0).status_code == 200
+    svc._model_lock.acquire()
+    try:
+        r = post_audio(2.0)
+    finally:
+        svc._model_lock.release()
+    assert r.status_code == 503 and r.json() == {"error": "busy"}
+
+
+def test_audio_over_the_duration_cap_answers_413_without_a_decode(post_audio, monkeypatch):
+    monkeypatch.setattr(svc, "MAX_SECONDS", 3.0)
+    monkeypatch.setattr(svc, "transcribe_pipeline",
+                        lambda *a, **k: pytest.fail("decoded audio over the cap"))
+    r = post_audio(3.5)
+    assert r.status_code == 413 and r.json() == {"detail": "audio_too_long"}

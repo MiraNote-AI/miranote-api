@@ -119,6 +119,7 @@ def app(stub_emotion, monkeypatch):
     monkeypatch.setenv("LLM_API_KEY", "fake")
     monkeypatch.setenv("WHISPER_MODEL", "tiny")
     monkeypatch.setenv("TRANSCRIBE_ENGINE", "whisper")
+    monkeypatch.setenv("WHISPER_CONTEXT_PROMPT", "")   # pinned: the default, not a .env
     main = load_voice_main()
     whisper = _RecordingWhisper()
     monkeypatch.setattr(main, "get_whisper_model", lambda: whisper)
@@ -156,10 +157,18 @@ def test_malformed_context_is_400_with_a_clear_message(app):
     assert whisper.calls == []
 
 
-def test_context_reaches_whisper_prompt_but_not_correction(app):
+def test_context_skips_whisper_prompt_by_default(app):
+    client, _, whisper, _ = app
+    assert _post(client, _ctx(hotwords=[SECRET])).status_code == 200
+    assert "initial_prompt" not in whisper.calls[0]
+
+
+def test_context_reaches_whisper_prompt_but_not_correction(app, monkeypatch):
     # Measured harmful (debug/stt-eval/ctx_eval/CORRECTION.md): the context
-    # block was removed from the correction prompt. Whisper still gets it.
-    client, _, whisper, seen = app
+    # block was removed from the correction prompt. Whisper still gets it
+    # when WHISPER_CONTEXT_PROMPT is on.
+    client, main, whisper, seen = app
+    monkeypatch.setattr(main, "WHISPER_CONTEXT_PROMPT", True)
     ctx = _ctx(hotwords=[SECRET], corrections=[{"from": "TJ", "to": "Trader Joe's"}])
     assert _post(client, ctx).status_code == 200
     assert SECRET in whisper.calls[0]["initial_prompt"]
@@ -167,8 +176,9 @@ def test_context_reaches_whisper_prompt_but_not_correction(app):
     assert SECRET not in seen[0]
 
 
-def test_lang_auto_also_gets_the_prompt(app):
-    client, _, whisper, _ = app
+def test_lang_auto_also_gets_the_prompt(app, monkeypatch):
+    client, main, whisper, _ = app
+    monkeypatch.setattr(main, "WHISPER_CONTEXT_PROMPT", True)
     _post(client, _ctx(hotwords=[SECRET]), lang="auto")
     assert len(whisper.calls) == 2
     assert all(SECRET in c["initial_prompt"] for c in whisper.calls)
@@ -189,7 +199,10 @@ def test_context_never_reaches_the_logs(app, capsys, caplog):
     assert "hotwords=1 corrections=1 history_chars=12" in text
 
 
-def test_funasr_gets_user_hotwords_and_fallback_gets_the_prompt(stub_emotion, monkeypatch):
+@pytest.mark.parametrize("prompt_flag", ["1", ""])
+def test_funasr_gets_user_hotwords_and_fallback_gets_the_prompt(stub_emotion, monkeypatch,
+                                                                prompt_flag):
+    monkeypatch.setenv("WHISPER_CONTEXT_PROMPT", prompt_flag)
     monkeypatch.setenv("BETA_TOKENS", "test-token")
     monkeypatch.setenv("LLM_API_KEY", "fake")
     monkeypatch.setenv("WHISPER_MODEL", "tiny")
@@ -220,7 +233,10 @@ def test_funasr_gets_user_hotwords_and_fallback_gets_the_prompt(stub_emotion, mo
 
     r = _post(client, ctx, correct="false")                      # PC down -> Whisper
     assert r.json()["fallback_from"] == "funasr"
-    assert "Alpha" in whisper.calls[-1]["initial_prompt"]
+    if prompt_flag:
+        assert "Alpha" in whisper.calls[-1]["initial_prompt"]
+    else:
+        assert "initial_prompt" not in whisper.calls[-1]
 
 
 # ---- ordering and caps for what biases the PC ----

@@ -1,33 +1,7 @@
 {
  "hotwords": [
   "MiraNote",
-  "TestFlight",
-  "Gemini",
-  "DeepSeek",
-  "Kimi",
-  "\u5343\u95ee",
-  "\u591a\u6a21\u6001",
-  "\u5185\u6d4b",
-  "Figma",
-  "onboarding",
-  "pipeline",
-  "research",
-  "agent",
-  "API key",
-  "UX",
-  "UI",
-  "feature",
-  "alpha",
-  "dark background",
-  "app logo",
-  "customize",
-  "intuitive",
-  "Trader Joe's",
-  "Costco",
-  "Stripe",
-  "Napa",
-  "Palo Alto",
-  "Mission Street",
-  "Hail Mary"
+  "Mira",
+  "TestFlight"
  ]
 }

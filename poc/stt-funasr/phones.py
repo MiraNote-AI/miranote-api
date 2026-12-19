@@ -5,7 +5,8 @@ English span can be compared (a Chinese transliteration of "Gemini" or
 Ported from debug/stt-eval/loop2/phones.py (loop2 RESULT.md). English: g2p_en
 ARPAbet, stress stripped (retrieval.py). Mandarin: pypinyin initial + final,
 each mapped to the nearest ARPAbet phones (the usual pinyin->ARPAbet table used
-to share phone sets in zh-en code-switch G2P/TTS lexicons). Tones are dropped.
+to share phone sets in zh-en code-switch G2P/TTS lexicons). Tones are dropped
+from the phones; tone_only_change checks them separately.
 """
 import re
 from functools import lru_cache
@@ -56,6 +57,20 @@ def phones(text):
         else:
             out += _en(s.lower())
     return out
+
+
+@lru_cache(maxsize=100000)
+def _tone3(ch):
+    return pinyin(ch, style=Style.TONE3, strict=False, neutral_tone_with_five=True)[0][0]
+
+
+def tone_only_change(a, b):
+    """Two Chinese spans with the same syllables that differ only in tone
+    (mai3 "buy" -> mai4 "sell"): identical phones here, a different word."""
+    if not (CJK.fullmatch(a or "") and CJK.fullmatch(b or "")) or len(a) != len(b):
+        return False
+    ta, tb = [_tone3(c) for c in a], [_tone3(c) for c in b]
+    return ta != tb and [t.rstrip("12345") for t in ta] == [t.rstrip("12345") for t in tb]
 
 
 def dist(a, b):
