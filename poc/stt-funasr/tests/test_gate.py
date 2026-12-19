@@ -33,6 +33,18 @@ def test_meaning_changes_are_refused(h0, h1):
     assert take(h0, h1) == (h0, 0)
 
 
+# The same probes with the pronoun inside a contraction: "he's" keys as
+# "hes", which is not in PRONOUNS, so he's -> she's was taken.
+@pytest.mark.parametrize("h0, h1", [
+    ("he's here now", "she's here now"),
+    ("he'll come today", "she'll come today"),
+    ("he'd like it", "she'd like it"),
+    ("we're late again", "they're late again"),
+])
+def test_pronoun_swaps_inside_contractions_are_refused(h0, h1):
+    assert take(h0, h1) == (h0, 0)
+
+
 @pytest.mark.parametrize("h0, h1", [
     ("I opened notion today", "I opened Nocean today"),      # tests/test_service.py
     ("I can't go", "I cannot go"),                           # same polarity

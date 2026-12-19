@@ -68,13 +68,18 @@ def span_text(us):
 
 def meaning_marks(us):
     """The negations, numbers and pronouns of a span, in order. A negation is
-    one mark whatever its form, so can't -> won't is not a change of polarity."""
+    one mark whatever its form, so can't -> won't is not a change of polarity.
+    A pronoun inside a contraction counts as the pronoun: he's -> she's is
+    he -> she (the key "hes" alone matches nothing)."""
     out = []
     for u, k in us:
+        word = u.lower().split("'")[0]
         if u.lower().endswith("n't") or k in NEGATIONS:
             out.append("<neg>")
         elif re.search(r"\d", k) or k in NUMBERS or k in PRONOUNS:
             out.append(k)
+        elif word in PRONOUNS:
+            out.append(word)
         elif k in TA1:
             out.append("<ta1>")
     return out
