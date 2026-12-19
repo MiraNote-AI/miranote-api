@@ -463,6 +463,24 @@ class WatchdogTest(unittest.TestCase):
         self.assertRegex(out, r"chat: /health failed on :\d+ \(1/3\), .*: connection refused\n")
         self.assertRegex(out, r"voice: /health failed on :\d+ \(1/3\), .*: HTTP 500\n")
 
+    def test_checks_an_extra_job_on_its_own_path(self):
+        # accounts (BETA_WATCH_EXTRA) is checked on its JWKS, never /health,
+        # which would query the database every run.
+        table = self.script.parent / "beta_services.sh"
+        port = self.healthy.server_address[1]
+        table.write_text(table.read_text() + (
+            f'BETA_SERVICES=()\n'
+            f'BETA_WATCH_EXTRA=("accounts:{port}:/.well-known/jwks.json"'
+            f' "spare:{self.hung_port}:/.well-known/jwks.json")\n'))
+        for name in ("accounts", "spare"):
+            self.set_pid(name, str(os.getpid()))
+        out = self.run_watchdog("--fails", "1")
+        self.assertEqual(self.healthy.paths, ["/.well-known/jwks.json"])
+        self.assertEqual(self.hung_lines, ["GET /.well-known/jwks.json HTTP/1.1"])
+        self.assertIn("spare: /.well-known/jwks.json failed on :", out)
+        self.assertIn("spare: restarted ai.miranote.beta-spare", out)
+        self.assertNotIn("accounts", out)
+
     def test_only_ever_calls_loopback_health(self):
         self.run_watchdog("--fails", "1")
         self.assertEqual(self.healthy.paths, ["/health"])

@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Template for the accounts service (poc/accounts) on 127.0.0.1:8007,
+  installed by hand (README.md, Accounts): fill __API_ROOT__ and __LOGS__
+  and write ai.miranote.beta-accounts.plist into ~/Library/LaunchAgents.
+  install_backend_services.sh does not touch it: its preflight would start
+  a second copy against the production database.
+
+  Shaped like ai.miranote.beta-backend (caffeinate -s, KeepAlive,
+  ThrottleInterval 30, ProcessType Standard, the log in logs/beta so
+  rotate_logs.sh covers it), but it runs poc/accounts/run.sh, so the flags
+  live in one reviewed place: loopback only, port 8007, no access log
+  (uvicorn's access log prints query strings). run.sh and caffeinate both
+  exec, so the pid launchd watches is uvicorn itself.
+
+  No PYTHONPATH: accounts imports its own modules from its directory and
+  never reads the repository root. Every setting comes from
+  poc/accounts/.env (config.py loads it by absolute path); nothing secret
+  is set here.
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>ai.miranote.beta-accounts</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/caffeinate</string>
+        <string>-s</string>
+        <string>__API_ROOT__/poc/accounts/run.sh</string>
+    </array>
+
+    <key>WorkingDirectory</key>
+    <string>__API_ROOT__/poc/accounts</string>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PATH</key>
+        <string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>LANG</key>
+        <string>en_US.UTF-8</string>
+        <key>PYTHONUNBUFFERED</key>
+        <string>1</string>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>ThrottleInterval</key>
+    <integer>30</integer>
+
+    <key>StandardOutPath</key>
+    <string>__LOGS__/accounts-service.log</string>
+    <key>StandardErrorPath</key>
+    <string>__LOGS__/accounts-service.log</string>
+
+    <key>ProcessType</key>
+    <string>Standard</string>
+</dict>
+</plist>

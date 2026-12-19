@@ -4,7 +4,8 @@
 #
 # launchd's KeepAlive only sees a process exit. A deadlock or a blocked event
 # loop keeps the port open and the pid alive, so each run calls every
-# backend's loopback /health (free: no service makes a model call there) and
+# backend's loopback /health (free: no service makes a model call there),
+# and each BETA_WATCH_EXTRA job's own liveness path (beta_services.sh), and
 # counts consecutive failures. After --fails of them in a row it runs
 # launchctl kickstart -k on that one job.
 #
@@ -74,9 +75,21 @@ uptime_s() {
   echo $(( 10#$d * 86400 + 10#$h * 3600 + 10#$m * 60 + 10#$s ))
 }
 
-now=$(date +%s)
-for spec in "${BETA_SERVICES[@]}"; do
+# name:port:path of every job to check: the backends' /health, then the
+# hand-installed extras.
+targets=()
+for spec in ${BETA_SERVICES[@]+"${BETA_SERVICES[@]}"}; do
   beta_parse "$spec"
+  targets+=("$svc_name:$svc_port:/health")
+done
+targets+=(${BETA_WATCH_EXTRA[@]+"${BETA_WATCH_EXTRA[@]}"})
+
+now=$(date +%s)
+for target in ${targets[@]+"${targets[@]}"}; do
+  svc_name="${target%%:*}"
+  rest="${target#*:}"
+  svc_port="${rest%%:*}"
+  path="${rest#*:}"
   label="$(beta_label "$svc_name")"
   fails_file="$STATE/$svc_name.fails"
   restarts_file="$STATE/$svc_name.restarts"
@@ -91,11 +104,11 @@ for spec in "${BETA_SERVICES[@]}"; do
 
   fails=$(cat "$fails_file" 2>/dev/null || echo 0)
   code=$(curl -s -f -m "$TIMEOUT" -o /dev/null -w '%{http_code}' \
-         "http://127.0.0.1:$svc_port/health")
+         "http://127.0.0.1:$svc_port$path")
   rc=$?
   if [ "$rc" -eq 0 ]; then
     if [ "$fails" -gt 0 ]; then
-      say "$svc_name: /health answers again after $fails failed check(s)"
+      say "$svc_name: $path answers again after $fails failed check(s)"
     fi
     rm -f "$fails_file"; continue
   fi
@@ -110,7 +123,7 @@ for spec in "${BETA_SERVICES[@]}"; do
 
   fails=$((fails + 1))
   echo "$fails" >"$fails_file"
-  say "$svc_name: /health failed on :$svc_port ($fails/$FAILS), pid $pid up ${up}s: $why"
+  say "$svc_name: $path failed on :$svc_port ($fails/$FAILS), pid $pid up ${up}s: $why"
   [ "$fails" -ge "$FAILS" ] || continue
 
   # Restarts in the last hour, one epoch second per line.

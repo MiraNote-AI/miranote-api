@@ -16,6 +16,17 @@ BETA_SERVICES=(
 )
 
 BETA_HOSTS="beta-text beta-image beta-chat beta-voice beta-collections"
+
+# Jobs installed by hand rather than by install_backend_services.sh, which
+# the watchdog checks too: name : port : liveness path. accounts
+# (ai.miranote.beta-accounts, README.md) is checked on its JWKS, which
+# answers from memory: its /health runs SELECT 1 on Neon, and a check every
+# 2 minutes would keep the database's compute from ever suspending.
+BETA_WATCH_EXTRA=(
+  "accounts:8007:/.well-known/jwks.json"
+)
+# Their public hostnames (status_backends.sh).
+BETA_EXTRA_HOSTS="beta-accounts"
 BETA_HEALTHCHECK_LABEL="ai.miranote.beta-healthcheck"
 BETA_TUNNEL_LABEL="ai.miranote.beta-tunnel"
 
