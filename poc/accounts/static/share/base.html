@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="{{ html_lang }}">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<meta name="referrer" content="no-referrer">
+<meta name="format-detection" content="telephone=no">
+<title>{% block title %}{{ s.brand }}{% endblock %}</title>
+{% block meta %}{% endblock %}
+<style>{{ css }}</style>
+</head>
+<body>
+<header class="site"><div class="wrap"><span class="brand">{{ s.brand }}</span></div></header>
+<main class="wrap">
+{% block main %}{% endblock %}
+</main>
+<footer class="site"><div class="wrap">
+{% block footer %}{% endblock %}
+<a href="{{ privacy_url }}">{{ s.privacy }}</a>
+</div></footer>
+</body>
+</html>

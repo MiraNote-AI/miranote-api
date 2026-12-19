@@ -15,7 +15,15 @@ TASTE_EVENTS_ENABLED=1. api #41: the shared beta token reserves and is
 daily-capped too (/usage/reserve_beta, caps in budget.py) while the AI
 services run with METER_BETA_TOKENS on. api #160: the internal tooling
 token reserves through the same route under the same switch, under its
-own daily cap.
+own daily cap. Collaboration v0 (api #174):
+shared collections, members, invite links and join (sharing.py); api
+#175: shared pages and files on R2 (sharing_pages.py, storage.py), whose
+unused files the hourly pass deletes (purge.py); api #176: the sync feed
+(sharing_sync.py), whose old changes the hourly pass prunes; api #178:
+reports, blocks and suspension (sharing_safety.py), the moderation
+webhook (sharing_webhook.py), retried by the hourly pass; api #179:
+the share link's web page, robots.txt and the universal-link file, on
+the share host only (share_site.py).
 
     GET /health -> {"status", "db"}; 503 when the database does not answer
     /auth/*, /.well-known/jwks.json, /me, DELETE /me -> see auth.py
@@ -23,6 +31,10 @@ own daily cap.
         /me/usage -> see usage.py
     /subscriptions/sync, /appstore/notifications -> see subscriptions.py
     /events, /me/preferences -> see taste.py
+    /shared/* -> see sharing.py, sharing_pages.py, sharing_sync.py and
+        sharing_safety.py
+    /s/{token}, /robots.txt, /.well-known/apple-app-site-association
+        (share host only) -> see share_site.py
 """
 
 from __future__ import annotations
@@ -36,7 +48,9 @@ import time
 from contextlib import asynccontextmanager
 
 import httpx
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
@@ -47,6 +61,13 @@ import budget
 import config
 import db
 import purge
+import share_site
+import sharing
+import sharing_pages
+import sharing_safety
+import sharing_sync
+import sharing_webhook
+import storage
 import subscriptions
 import taste
 import tokens
@@ -95,6 +116,8 @@ _setup_logging()
 # Tests swap in an httpx.MockTransport serving a fake Apple (keys, token
 # and revoke endpoints).
 APPLE_TRANSPORT = None
+# The same for the moderation webhook (a fake Discord, api #178).
+WEBHOOK_TRANSPORT = None
 
 
 @asynccontextmanager
@@ -103,6 +126,12 @@ async def lifespan(app: FastAPI):
     startup whether it is reachable. The service still starts when it is not
     (Neon may be waking up); /health answers 503 until it is."""
     app.state.internal_secret = config.internal_secret()
+    app.state.share_link_key = config.share_link_key()
+    app.state.share_limits = sharing.Limits()
+    # None without SHARING_REPORT_WEBHOOK_URL: reports are only stored.
+    # A URL that is not https stops startup here.
+    app.state.report_webhook = sharing_webhook.from_config(WEBHOOK_TRANSPORT)
+    app.state.share_site = share_site.from_config()
     app.state.budgets = budget.from_env()
     app.state.beta_caps = budget.beta_caps_from_env()
     app.state.tooling_caps = budget.tooling_caps_from_env()
@@ -116,9 +145,13 @@ async def lifespan(app: FastAPI):
     app.state.apple_keys = apple.AppleKeys(httpx.AsyncClient(timeout=5, transport=APPLE_TRANSPORT))
     app.state.apple_revoker = apple.revoker_from_config(httpx.AsyncClient(timeout=5, transport=APPLE_TRANSPORT))
     app.state.appstore = appstore.from_config()
+    # None without the R2 settings: the file routes answer 503.
+    app.state.storage = storage.from_config()
     ok = await db.ping(app.state.engine, config.HEALTH_DB_TIMEOUT_SECONDS)
     log.info("startup", extra={"db": "ok" if ok else "unreachable"})
-    purge_task = asyncio.create_task(purge.run_forever(app.state.engine))
+    purge_task = asyncio.create_task(
+        purge.run_forever(app.state.engine, app.state.storage, app.state.report_webhook)
+    )
     try:
         yield
     finally:
@@ -127,6 +160,8 @@ async def lifespan(app: FastAPI):
         await app.state.apple_revoker.aclose()
         await app.state.apple_keys.aclose()
         await app.state.appstore.aclose()
+        if app.state.report_webhook is not None:
+            await app.state.report_webhook.aclose()
 
 
 # No /docs, /redoc or /openapi.json: there is no beta gate in front of this
@@ -151,12 +186,47 @@ app.include_router(auth.router)
 app.include_router(usage.router)
 app.include_router(subscriptions.router)
 app.include_router(taste.router)
+# 300 calls a minute per user across /shared/* (design 6.5, api #176); the
+# public preview counts per IP instead.
+_SHARED_CALLS = [Depends(sharing.count_call)]
+app.include_router(sharing.router, dependencies=_SHARED_CALLS)
+app.include_router(sharing.public_router)
+app.include_router(sharing_pages.router, dependencies=_SHARED_CALLS)
+app.include_router(sharing_sync.router, dependencies=_SHARED_CALLS)
+app.include_router(sharing_safety.router, dependencies=_SHARED_CALLS)
+app.add_exception_handler(sharing.ShareError, sharing.share_error_handler)
+# The share link's page, robots.txt and the universal-link file (api #179):
+# public, on the share host only, counted per IP like the preview.
+app.include_router(share_site.router)
+
+
+@app.exception_handler(RequestValidationError)
+async def _invalid_request(request: Request, exc: RequestValidationError):
+    """/shared/* answers {"reason", "detail"} for a body that does not
+    parse too (design 6.2); every other route keeps FastAPI's answer."""
+    if request.url.path.startswith("/shared/"):
+        return sharing.invalid_request(exc)
+    return await request_validation_exception_handler(request, exc)
+
+
+# The JSON preview and join, and the share page (api #179).
+_TOKEN_PATHS = ("/shared/links/", "/s/")
+
+
+def _loggable_path(path: str) -> str:
+    """The path without an invite token: a token is a working link."""
+    for prefix in _TOKEN_PATHS:
+        if path.startswith(prefix):
+            _, slash, rest = path[len(prefix):].partition("/")
+            return prefix + "{token}" + slash + rest
+    return path
 
 
 # Logs method, path, status and time only. Never the body, the headers or
 # the query string: they carry identity tokens, refresh tokens and Apple's
-# signed payloads. uvicorn's own access log (which prints the query string)
-# is turned off in run.sh for the same reason.
+# signed payloads. Nor an invite token in a /shared/links/ or /s/ path
+# (_loggable_path). uvicorn's own access log (which prints the query string
+# and the path) is turned off in run.sh for the same reason.
 @app.middleware("http")
 async def _log_request(request: Request, call_next):
     started = time.monotonic()
@@ -165,7 +235,7 @@ async def _log_request(request: Request, call_next):
         "request",
         extra={
             "method": request.method,
-            "path": request.url.path,
+            "path": _loggable_path(request.url.path),
             "status": response.status_code,
             "ms": round((time.monotonic() - started) * 1000),
         },

@@ -1,5 +1,5 @@
-"""Alembic up and down against real Postgres, and models.py kept in step
-with the migrations."""
+"""Alembic up and down against real Postgres, and models.py and
+sharing_models.py kept in step with the migrations."""
 
 from __future__ import annotations
 
@@ -13,7 +13,8 @@ from sqlalchemy.pool import NullPool
 
 import db
 import models
-from tests.conftest import TABLES, TEST_URL, run_sql
+import sharing_models  # noqa: F401 -- puts the shared_* tables on models.Base.metadata
+from tests.conftest import ACCOUNTS_TABLES, SHARING_TABLES, TABLES, TEST_URL, run_sql
 
 
 def _tables():
@@ -23,9 +24,9 @@ def _tables():
     return {r[0] for r in rows}
 
 
-def test_upgrade_creates_exactly_the_tier1_and_tier2_tables(migrated):
+def test_upgrade_creates_exactly_the_accounts_and_sharing_tables(migrated):
     assert _tables() == set(TABLES) | {"alembic_version"}
-    assert run_sql("SELECT version_num FROM alembic_version") == [("0004",)]
+    assert run_sql("SELECT version_num FROM alembic_version") == [("0007",)]
 
 
 def test_downgrade_to_base_drops_everything_and_upgrade_restores_it(migrated):
@@ -35,6 +36,68 @@ def test_downgrade_to_base_drops_everything_and_upgrade_restores_it(migrated):
 
     command.upgrade(migrated, "head")
     assert _tables() == set(TABLES) | {"alembic_version"}
+
+
+def test_downgrade_below_0006_drops_only_the_sharing_tables_and_keeps_accounts_rows(migrated):
+    # 0006 on a database that already holds accounts: down below it and up
+    # again, as an operator would roll it back on Neon.
+    user = run_sql("INSERT INTO users (apple_sub, apple_team_id) VALUES ('mig-1', 'T') RETURNING id")[0][0]
+    try:
+        command.downgrade(migrated, "0005")
+        assert _tables() == set(ACCOUNTS_TABLES) | {"alembic_version"}
+        assert run_sql("SELECT version_num FROM alembic_version") == [("0005",)]
+        assert run_sql("SELECT id FROM users") == [(user,)]
+
+        command.upgrade(migrated, "head")
+        assert _tables() == set(TABLES) | {"alembic_version"}
+        assert run_sql("SELECT version_num FROM alembic_version") == [("0007",)]
+        assert run_sql("SELECT id FROM users") == [(user,)]
+    finally:
+        command.upgrade(migrated, "head")
+        run_sql("DELETE FROM users WHERE id = :u", u=user)
+
+
+def _columns(table):
+    return {
+        r[0]: r[1]
+        for r in run_sql(
+            "SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = :t", t=table
+        )
+    }
+
+
+def test_0007_down_and_up_keeps_reports_and_named_profiles(migrated):
+    # api #178: shared_reports.posted_at, and a profile that only holds a
+    # suspension. Down one step drops both; up again marks the reports
+    # already there as posted, so they are not posted a second time.
+    named, unnamed = (
+        run_sql("INSERT INTO users (apple_sub, apple_team_id) VALUES (:s, 'T') RETURNING id", s=s)[0][0]
+        for s in ("mig-7a", "mig-7b")
+    )
+    try:
+        run_sql("INSERT INTO shared_profiles (user_id, display_name, suspended_at) VALUES (:u, 'Ann', now())", u=named)
+        run_sql("INSERT INTO shared_profiles (user_id, suspended_at) VALUES (:u, now())", u=unnamed)
+        report = run_sql(
+            "INSERT INTO shared_reports (collection_id, reason) VALUES (gen_random_uuid(), 'spam') RETURNING id"
+        )[0][0]
+        assert _columns("shared_reports")["posted_at"] == "YES"
+        assert _columns("shared_profiles")["display_name"] == "YES"
+
+        command.downgrade(migrated, "-1")
+        assert run_sql("SELECT version_num FROM alembic_version") == [("0006",)]
+        assert "posted_at" not in _columns("shared_reports")
+        assert _columns("shared_profiles")["display_name"] == "NO"
+        assert run_sql("SELECT user_id, display_name FROM shared_profiles") == [(named, "Ann")]
+        assert run_sql("SELECT id FROM shared_reports") == [(report,)]
+
+        command.upgrade(migrated, "head")
+        assert run_sql("SELECT version_num FROM alembic_version") == [("0007",)]
+        assert run_sql("SELECT id, posted_at = created_at FROM shared_reports") == [(report, True)]
+        assert _columns("shared_profiles")["display_name"] == "YES"
+    finally:
+        command.upgrade(migrated, "head")
+        run_sql("DELETE FROM shared_reports")
+        run_sql("DELETE FROM users WHERE id IN (:a, :b)", a=named, b=unnamed)
 
 
 def _plan(sql):
@@ -58,7 +121,12 @@ def _plan(sql):
 
 # Queries that run across every user, and the index each one needs: the
 # cost kill switch (design 6.3), revoking one sign-in (3.2), and the two
-# deletes of taste events: retention and the switch turned off (4.2).
+# deletes of taste events: retention and the switch turned off (4.2). Then
+# the four indexes of the collaboration design 4.1: a user's collections
+# (sync), a collection's pages, a user's storage quota, a page's files; and
+# the two 0006 adds: the collections a user owns (route 3's count, the
+# foreign key check on every delete from users, the sharing purge) and a
+# collection's files (the collection-delete cascade, queueing R2 deletes).
 _INDEXED_QUERIES = [
     (
         "cost kill switch",
@@ -82,6 +150,37 @@ _INDEXED_QUERIES = [
         "DELETE FROM taste_events WHERE user_id = '00000000-0000-0000-0000-000000000003'",
         "ix_taste_events_user_id",
     ),
+    (
+        "a user's shared collections",
+        "SELECT collection_id, role FROM shared_members WHERE user_id = '00000000-0000-0000-0000-000000000004'",
+        "ix_shared_members_user_id",
+    ),
+    (
+        "a collection's pages",
+        "SELECT id, version FROM shared_pages WHERE collection_id = '00000000-0000-0000-0000-000000000005'",
+        "ix_shared_pages_collection_id",
+    ),
+    (
+        "shared storage quota",
+        "SELECT sum(byte_size) FROM shared_assets WHERE uploader_id = '00000000-0000-0000-0000-000000000006'",
+        "ix_shared_assets_uploader_id",
+    ),
+    (
+        "a page's files",
+        "UPDATE shared_assets SET unreferenced_since = now() "
+        "WHERE page_id = '00000000-0000-0000-0000-000000000007'",
+        "ix_shared_assets_page_id",
+    ),
+    (
+        "the collections a user owns",
+        "SELECT count(*) FROM shared_collections WHERE owner_id = '00000000-0000-0000-0000-000000000008'",
+        "ix_shared_collections_owner_id",
+    ),
+    (
+        "a collection's files",
+        "SELECT id FROM shared_assets WHERE collection_id = '00000000-0000-0000-0000-000000000009'",
+        "ix_shared_assets_collection_id",
+    ),
 ]
 
 
@@ -101,6 +200,20 @@ def test_every_id_is_uuid_and_every_time_is_timestamptz(migrated):
             assert data_type == "timestamp with time zone", (table, column)
         if column in ("id", "user_id", "family_id", "request_id"):
             assert data_type == "uuid", (table, column)
+
+
+def test_every_sharing_id_is_uuid_and_every_sharing_time_is_timestamptz(migrated):
+    rows = run_sql(
+        "SELECT table_name, column_name, data_type FROM information_schema.columns "
+        "WHERE table_schema = 'public' AND table_name LIKE 'shared\\_%'"
+    )
+    assert {r[0] for r in rows} == set(SHARING_TABLES)
+    times = ("at", "until", "unreferenced_since", "memory_date")
+    for table, column, data_type in rows:
+        if column == "id" or column.endswith("_id") or column in ("created_by", "updated_by"):
+            assert data_type == "uuid", (table, column)
+        if column.endswith("_at") or column in times:
+            assert data_type == "timestamp with time zone", (table, column)
 
 
 def test_models_match_the_migrations(migrated):

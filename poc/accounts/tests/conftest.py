@@ -47,6 +47,16 @@ os.environ["ACCOUNTS_SIGNING_KEY"] = new_ec_key_pem()
 os.environ.pop("ACCOUNTS_PREVIOUS_PUBLIC_KEY", None)
 INTERNAL_SECRET = "test-internal-secret"
 os.environ["ACCOUNTS_INTERNAL_SECRET"] = INTERNAL_SECRET
+# The invite-link key for this run (api #174); tests that rotate set their own.
+SHARE_LINK_KEY = "test-share-link-key-0123456789abcdef"
+os.environ["SHARE_LINK_KEY"] = SHARE_LINK_KEY
+# No real bucket, whatever the shell holds (api #175): the app starts
+# without storage, and tests that need it install tests/fake_r2.py.
+for _name in ("R2_ENDPOINT", "R2_BUCKET", "R2_ACCESS_KEY_ID", "R2_SECRET_ACCESS_KEY"):
+    os.environ.pop(_name, None)
+# Nor a real moderation webhook (api #178): reports are only stored, and
+# tests that post install a fake Discord (tests/test_sharing_safety.py).
+os.environ.pop("SHARING_REPORT_WEBHOOK_URL", None)
 
 from alembic import command  # noqa: E402
 from alembic.config import Config  # noqa: E402
@@ -55,7 +65,15 @@ from sqlalchemy.pool import NullPool  # noqa: E402
 
 import db  # noqa: E402
 
-TABLES = ("users", "sessions", "subscriptions", "app_store_notifications", "ai_usage", "app_attest_keys", "taste_events")
+ACCOUNTS_TABLES = (
+    "users", "sessions", "subscriptions", "app_store_notifications", "ai_usage", "app_attest_keys", "taste_events",
+)
+# Collaboration v0 (api #173, migration 0006).
+SHARING_TABLES = (
+    "shared_profiles", "shared_collections", "shared_members", "shared_links", "shared_pages", "shared_assets",
+    "shared_changes", "shared_presence", "shared_reports", "shared_blocks", "shared_asset_deletions",
+)
+TABLES = ACCOUNTS_TABLES + SHARING_TABLES
 
 
 def alembic_config() -> Config:
