@@ -39,6 +39,9 @@ for spec in "${BETA_SERVICES[@]}"; do
   beta_parse "$spec"
   job_line "$(beta_label "$svc_name")"
 done
+for extra in ${BETA_WATCH_EXTRA[@]+"${BETA_WATCH_EXTRA[@]}"}; do
+  job_line "$(beta_label "${extra%%:*}")"
+done
 job_line "$BETA_HEALTHCHECK_LABEL"
 job_line "$BETA_TUNNEL_LABEL"
 
@@ -49,9 +52,17 @@ for spec in "${BETA_SERVICES[@]}"; do
   owner="$(lsof -tiTCP:"$svc_port" -sTCP:LISTEN 2>/dev/null | head -1)"
   printf "   %-12s :%-5s %s  listener pid %s\n" "$svc_name" "$svc_port" "$code" "${owner:-none}"
 done
+# The hand-installed extras (accounts): /health here runs one query on its
+# database, fine for a status run by hand (the watchdog uses its own path).
+for extra in ${BETA_WATCH_EXTRA[@]+"${BETA_WATCH_EXTRA[@]}"}; do
+  name="${extra%%:*}"; rest="${extra#*:}"; port="${rest%%:*}"
+  code="$(curl -s -m 10 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$port/health")"
+  owner="$(lsof -tiTCP:"$port" -sTCP:LISTEN 2>/dev/null | head -1)"
+  printf "   %-12s :%-5s %s  listener pid %s\n" "$name" "$port" "$code" "${owner:-none}"
+done
 
 echo "== public /health"
-for h in $BETA_HOSTS; do
+for h in $BETA_HOSTS $BETA_EXTRA_HOSTS; do
   code="$(curl -s -m 15 -o /dev/null -w '%{http_code}' "https://$h.miranote.app/health")"
   printf "   %-46s %s\n" "https://$h.miranote.app/health" "$code"
 done

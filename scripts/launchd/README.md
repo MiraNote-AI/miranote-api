@@ -11,6 +11,7 @@ GUI session: it starts at login and launchd restarts it when it dies.
 | `ai.miranote.beta-chat` | chatbot on 127.0.0.1:8003 | `install_backend_services.sh` |
 | `ai.miranote.beta-voice` | voice-to-text on 127.0.0.1:8005 | `install_backend_services.sh` |
 | `ai.miranote.beta-collections` | photo-collections on 127.0.0.1:8006 | `install_backend_services.sh` |
+| `ai.miranote.beta-accounts` | the accounts service (`poc/accounts/run.sh`) on 127.0.0.1:8007 | by hand, see Accounts below |
 | `ai.miranote.beta-healthcheck` | one curl at login that records whether all of the above answer | `install_backend_services.sh` |
 | `ai.miranote.beta-watchdog` | every 2 min, restarts a backend whose `/health` stopped answering | by hand, see below |
 | `ai.miranote.beta-logrotate` | daily at 04:00, rotates every log in `logs/beta` over 10 MB or holding lines 30 days old, deletes every line before it is 90 days old | by hand, see below |
@@ -136,6 +137,34 @@ done
 
 Going back to the manual script needs nothing here: the watchdog skips
 a job that is not loaded.
+
+## Accounts
+
+`ai.miranote.beta-accounts` runs `poc/accounts/run.sh` (loopback, port
+8007, uvicorn's access log off) from `ai.miranote.beta-accounts.plist.template`.
+It is installed by hand, not by `install_backend_services.sh`, whose
+preflight would start a second copy against the production database. It
+needs `poc/accounts/.venv`, `poc/accounts/.env` and a migrated database
+first (`poc/accounts/README.md`, Setup and Deploy). From the repository root:
+
+```bash
+D=gui/$(id -u)
+A=~/Library/LaunchAgents
+sed -e "s|__API_ROOT__|$PWD|g" -e "s|__LOGS__|$PWD/logs/beta|g" \
+  scripts/launchd/ai.miranote.beta-accounts.plist.template >$A/ai.miranote.beta-accounts.plist
+plutil -lint $A/ai.miranote.beta-accounts.plist
+launchctl bootstrap $D $A/ai.miranote.beta-accounts.plist
+curl -s 127.0.0.1:8007/health    # {"status":"ok","db":"ok"}
+```
+
+The watchdog checks it with the other backends (`BETA_WATCH_EXTRA` in
+`beta_services.sh`), on `/.well-known/jwks.json` rather than `/health`:
+`/health` runs `SELECT 1` on Neon, and a check every 2 minutes would keep
+the database's compute from ever suspending. Its log is
+`logs/beta/accounts-service.log`, one JSON line per request. Stop it with
+`launchctl bootout $D/ai.miranote.beta-accounts`; the AI services keep
+serving the beta token while it is down (`METER_BETA_TOKENS` off), and
+answer signed-in calls 503 `accounts_unavailable`.
 
 ## Limits
 

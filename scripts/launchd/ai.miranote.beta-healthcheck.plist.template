@@ -46,11 +46,14 @@
         <string>http://127.0.0.1:8003/health</string>
         <string>http://127.0.0.1:8005/health</string>
         <string>http://127.0.0.1:8006/health</string>
+        <string>http://127.0.0.1:8007/health</string>
         <string>https://beta-text.miranote.app/health</string>
         <string>https://beta-image.miranote.app/health</string>
         <string>https://beta-chat.miranote.app/health</string>
         <string>https://beta-voice.miranote.app/health</string>
         <string>https://beta-collections.miranote.app/health</string>
+        <string>https://beta-accounts.miranote.app/health</string>
+        <string>https://share.miranote.app/robots.txt</string>
     </array>
 
     <key>RunAtLoad</key>
