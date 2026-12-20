@@ -23,7 +23,7 @@ from openai import OpenAI
 
 from poc.chatbot import canvas, journal, tools
 from poc.chatbot.chat_loop import (
-    ActionGuard, ChatTurnResult, EmptyReply, ToolNotOffered, UnknownSession,
+    ChatTurnResult, EmptyReply, ToolNotOffered, UnknownSession,
     drop_unrenderable, run_turn,
 )
 from poc.chatbot.config import ChatbotConfig
@@ -71,13 +71,19 @@ client = OpenAI(**client_kwargs)
 
 SYSTEM_PROMPT = (Path(__file__).parent / "prompts" / "system.txt").read_text(encoding="utf-8")
 JOURNAL_PROMPT = (Path(__file__).parent / "prompts" / "journal.txt").read_text(encoding="utf-8")
-CANVAS_PROMPT = canvas.CANVAS_PROMPT_PATH.read_text(encoding="utf-8")
+# Keyed by whether the app lands add_text (canvas.lands_add_text).
+CANVAS_PROMPTS = {add_text: canvas.canvas_prompt(add_text) for add_text in (False, True)}
 
 
 def _tool_sets(find_quote: bool) -> Dict[str, List[Dict[str, Any]]]:
     """The tools each mode offers the model."""
     base = tools.TOOLS if find_quote else [t for t in tools.TOOLS if t["function"]["name"] != "find_quote"]
-    return {"plain": base, "journal": journal.journal_tools(base), "canvas": canvas.canvas_tools(base)}
+    return {
+        "plain": base,
+        "journal": journal.journal_tools(base),
+        "canvas": canvas.canvas_tools(base),
+        "canvas_add_text": canvas.canvas_tools(base, add_text=True),
+    }
 
 
 # Every mode offers find_quote until the startup check finds the retrieval
@@ -192,6 +198,10 @@ class PageIn(BaseModel):
     # base64 JPEG of the page as the user sees it. Present on every
     # canvas turn; spent only if the model calls look_at_page.
     image: Optional[str] = None
+    # What the app can land beyond the page tools every build has.
+    # "add_text": it places add_text's words on the page (miranote-ios#166).
+    # Missing, null or unknown names: it cannot.
+    can: Optional[List[str]] = None
 
 
 class ChatRequest(BaseModel):
@@ -231,6 +241,9 @@ async def chat(req: ChatRequest, request: Request):
     if canvas_mode:
         page = req.page.model_dump()
         image_b64 = page.pop("image", None)
+        # Builds that land add_text get it; every other build writes
+        # through create_note, which it lands on this page.
+        add_text = canvas.lands_add_text(page.pop("can", None))
         try:
             image_bytes = base64.b64decode(image_b64) if image_b64 else None
         except Exception:  # noqa: BLE001 -- a bad image only costs the look
@@ -241,18 +254,15 @@ async def chat(req: ChatRequest, request: Request):
         transient_prefix = canvas.render_page(page)
         # look_at_page calls the image service as the caller, like the
         # text tools: its gate answers 401 to a call without a token.
-        dispatcher = canvas.build_dispatcher(image_bytes, image_client.for_caller(authorization), dispatcher)
-        turn_tools = tool_sets["canvas"]
-        prompt = CANVAS_PROMPT
+        dispatcher = canvas.build_dispatcher(
+            image_bytes, image_client.for_caller(authorization), dispatcher, add_text=add_text,
+        )
+        turn_tools = tool_sets["canvas_add_text" if add_text else "canvas"]
+        prompt = CANVAS_PROMPTS[add_text]
         # A look with no follow-through is how a weak model "tidies" a
         # page into a chat bubble; the guard gives it one corrective
         # turn with the tools still on the table.
-        action_guard = ActionGuard(
-            look_tool="look_at_page",
-            action_tools=sorted(canvas.CANVAS_TOOL_NAMES - {"look_at_page"}),
-            nudge=canvas.ACTION_NUDGE,
-            keep=canvas.ACTION_KEEP,
-        )
+        action_guard = canvas.action_guard(add_text)
     elif journal_mode:
         message = journal.compose_user_message(
             req.message, [n.model_dump() for n in req.notes]

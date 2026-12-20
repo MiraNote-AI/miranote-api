@@ -125,6 +125,16 @@ All `read_doc`/`list_docs`/`search_docs` calls resolve paths under
 `DOCS_ROOT`; anything escaping is rejected with
 `{"error": "...outside DOCS_ROOT"}`.
 
+A request with `notes` runs in journal mode: the docs tools are withheld
+and `create_note` (a draft of a new page) joins. A request with `page`
+runs in canvas mode: the docs and text tools are withheld, and the page
+tools join (`edit_page`, `set_background`, `clear_background`,
+`look_at_page`, `restyle_photo`), plus one tool that puts new words on
+the page. That is `add_text(text, role?, below?)` when `page.can` lists
+`"add_text"` (the app lands it), and otherwise `create_note`, whose body
+the app lands on the page being edited. The page tools are handoffs: the
+app reads their arguments from `tool_trace`.
+
 ## HTTP API
 
 | Method | Path | Body | Notes |

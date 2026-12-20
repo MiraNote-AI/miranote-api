@@ -148,12 +148,20 @@ def svc(monkeypatch):
     return chat, reached, accounts
 
 
-@pytest.mark.parametrize("mode", [{"notes": []}, {"page": PAGE}, {}], ids=["journal", "canvas", "plain"])
+# Canvas mode does not offer the text tools (miranote-ios#166).
+@pytest.mark.parametrize("mode", [{"notes": []}, {}], ids=["journal", "plain"])
 def test_a_text_tool_reaches_the_text_route_with_the_callers_header(svc, mode):
     chat, reached, _ = svc
     body = chat([_calls(_call("c1", "clean_text", {"text": "mesy note"})), _says("Cleaned.")], BETA, **mode)
     assert [(r["path"], r["Authorization"]) for r in reached] == [("/clean", BETA["Authorization"])]
     assert json.loads(body["tool_trace"][0]["result_preview"]) == {"original": "mesy note", "cleaned": "mesy note (done)"}
+
+
+def test_a_text_tool_never_reaches_the_text_route_from_the_canvas(svc):
+    chat, reached, _ = svc
+    body = chat([_calls(_call("c1", "clean_text", {"text": "mesy note"})), _says("Cleaned.")], BETA, page=PAGE)
+    assert reached == []
+    assert json.loads(body["tool_trace"][0]["result_preview"]) == {"error": "unknown tool: clean_text"}
 
 
 def test_a_signed_in_writers_token_reaches_the_text_route(svc):
@@ -359,7 +367,8 @@ def test_find_quote_is_offered_only_when_retrieval_answered_at_startup(startup, 
         health = http.get("/health").json()["tools"]
     for mode, names in offered.items():
         assert ("find_quote" in names) == up, mode
-        assert "clean_text" in names, mode
+        # Canvas mode withholds the text tools (miranote-ios#166).
+        assert ("clean_text" in names) == (mode != "canvas"), mode
     assert ("find_quote" in health) == up
     # Checked once, at startup, with a short timeout.
     (url, timeout), = checked

@@ -644,6 +644,35 @@ def test_a_claimed_change_the_model_cannot_make_is_not_shown_as_done():
     assert store.get(result.session_id)[-1] == {"role": "assistant", "content": honest}
 
 
+@pytest.mark.parametrize("add_text, writer", [(True, "add_text"), (False, "create_note")])
+def test_a_look_then_a_write_on_the_canvas_needs_no_nudge(add_text, writer):
+    # miranote-ios#166: putting new words on the page is a change, so the
+    # canvas guard must not ask the model to "make the change now" after it.
+    from poc.chatbot import canvas
+
+    args = {"text": "Mist over the water."} if add_text else {"title": "Lake", "body": "Mist over the water."}
+    scripted = [
+        _resp(_msg(tool_calls=[_tool_call("c1", "look_at_page", {})])),
+        _resp(_msg(tool_calls=[_tool_call("c2", writer, args)])),
+        _resp(_msg(content="Added a quiet line.")),
+    ]
+    client = FakeClient(scripted)
+    store = SessionStore(ttl_seconds=60)
+    result = run_turn(
+        client=client, session_store=store, session_id=None,
+        user_message="write a sentence under the photo", model="fake",
+        tools=[{"type": "function", "function": {"name": "x"}}],
+        tool_dispatcher=lambda name, args: {"placed": True},
+        max_iterations=6, max_history=40,
+        system_prompt="sys", action_guard=canvas.action_guard(add_text),
+    )
+    assert result.reply == "Added a quiet line."
+    assert [t["name"] for t in result.tool_trace] == ["look_at_page", writer]
+    assert len(client.chat.completions.calls) == 3
+    history = store.get(result.session_id)
+    assert not any(m.get("role") == "user" and "have not changed it" in m.get("content", "") for m in history)
+
+
 def test_a_note_made_in_answer_to_the_nudge_reaches_the_app():
     scripted = [
         _resp(_msg(tool_calls=[_tool_call("c1", "look_at_page", {})])),
