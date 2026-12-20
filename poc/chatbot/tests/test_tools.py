@@ -158,7 +158,7 @@ def test_dispatch_text_tool_wraps_runtime_error(tmp_docs):
     assert "text service down" in out["error"]
 
 
-@pytest.mark.parametrize("name", sorted(tools._TEXT_TOOL_NAMES))
+@pytest.mark.parametrize("name", sorted(tools.TEXT_TOOL_NAMES))
 def test_dispatch_text_tool_without_client_returns_clear_error(tmp_docs, name):
     # text_client defaults to None when TEXT_API_URL is not configured; the
     # guard should yield a clear message rather than an AttributeError on None.

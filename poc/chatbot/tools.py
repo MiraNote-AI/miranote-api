@@ -195,7 +195,7 @@ TOOLS: List[Dict[str, Any]] = [
 ]
 
 # Tools that delegate to the text-clean-expand service via config.text_client.
-_TEXT_TOOL_NAMES = frozenset({
+TEXT_TOOL_NAMES = frozenset({
     "clean_text", "expand_text", "polish_text",
     "shorten_text", "extract_keywords", "generate_caption",
 })
@@ -227,7 +227,7 @@ def dispatch(
         # Text tools delegate to text-clean-expand; if TEXT_API_URL was not
         # configured, text_client is None. Guard here so the model gets a
         # clear message instead of a cryptic AttributeError on None.
-        if name in _TEXT_TOOL_NAMES and text is None:
+        if name in TEXT_TOOL_NAMES and text is None:
             return {"error": "text tools unavailable: TEXT_API_URL not configured"}
         if name == "clean_text":
             return text.clean(args["text"], args.get("context"))

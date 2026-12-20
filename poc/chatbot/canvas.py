@@ -10,10 +10,12 @@ request but is only spent when the model calls look_at_page.
 """
 from __future__ import annotations
 
+import copy
 import pathlib
 from typing import Any, Callable, Dict, List, Optional
 
-from poc.chatbot import journal
+from poc.chatbot import journal, tools
+from poc.chatbot.chat_loop import ActionGuard
 
 MAX_ELEMENTS = 24
 MAX_SAYS_CHARS = 200
@@ -85,10 +87,39 @@ def render_page(page: Dict[str, Any]) -> str:
 
 CANVAS_PROMPT_PATH = pathlib.Path(__file__).parent / "prompts" / "canvas.txt"
 
+# How canvas mode puts new words on the page (miranote-ios#166). An app
+# that lands add_text says so in the request (page.can); every build
+# installed before that lands create_note on the page being edited
+# (MiraIntent.landedDraft), so it writes through create_note instead. Each
+# way has its own rule, appended to canvas.txt.
+ADD_TEXT = "add_text"
+_WRITE_RULE_PATHS = {
+    True: CANVAS_PROMPT_PATH.parent / "canvas_add_text.txt",
+    False: CANVAS_PROMPT_PATH.parent / "canvas_create_note.txt",
+}
+
 CANVAS_TOOL_NAMES = {
     "edit_page", "set_background", "clear_background", "look_at_page",
-    "restyle_photo",
+    "restyle_photo", ADD_TEXT,
 }
+
+
+def lands_add_text(can: Optional[List[str]]) -> bool:
+    """Whether the app said it lands add_text. A missing `can`, or one
+    without "add_text", is no."""
+    return ADD_TEXT in (can or [])
+
+
+def _writer(add_text: bool) -> str:
+    """The tool that puts new words on the page in this mode."""
+    return ADD_TEXT if add_text else "create_note"
+
+
+def canvas_prompt(add_text: bool) -> str:
+    """canvas.txt plus the rule for this mode's way of writing."""
+    base = CANVAS_PROMPT_PATH.read_text(encoding="utf-8").rstrip("\n")
+    rule = _WRITE_RULE_PATHS[add_text].read_text(encoding="utf-8").strip("\n")
+    return base + "\n" + rule + "\n"
 
 # Descriptions (with their Chinese trigger phrases) live in prompts/,
 # which is the CJK-allowlisted path; code stays ASCII.
@@ -176,10 +207,63 @@ RESTYLE_PHOTO_TOOL = _tool(
 )
 
 
-def canvas_tools(all_tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """The journal set plus the page tools. Docs tools stay behind."""
-    return list(journal.journal_tools(all_tools)) + [
-        EDIT_PAGE_TOOL, SET_BACKGROUND_TOOL, CLEAR_BACKGROUND_TOOL, LOOK_AT_PAGE_TOOL,
+ADD_TEXT_TOOL = _tool(
+    ADD_TEXT,
+    {
+        "text": {
+            "type": "string",
+            "description": (
+                "The exact words to put on the page, written by you, in the "
+                "language the user wrote in. No quotes around them, no "
+                "commentary."
+            ),
+        },
+        "role": {
+            "type": "string", "enum": ["title", "caption", "text"], "default": "text",
+            "description": (
+                "title for a page title, caption for a short line that goes "
+                "with a photo or another element, text for anything longer."
+            ),
+        },
+        "below": {
+            "type": "string",
+            "description": (
+                "The handle of the element the user named, from the page "
+                "block (e.g. p1 for 'under the photo'). Leave it out when "
+                "they did not say where."
+            ),
+        },
+    },
+    ["text"],
+)
+
+# Without add_text, create_note is how the words reach the page: the app
+# lands its body on the page being edited, not as a new page. Same
+# arguments as journal's (installed builds read title and body); its own
+# description. Journal mode keeps journal.CREATE_NOTE_TOOL as it is.
+CANVAS_CREATE_NOTE_TOOL: Dict[str, Any] = copy.deepcopy(journal.CREATE_NOTE_TOOL)
+CANVAS_CREATE_NOTE_TOOL["function"]["description"] = _DESCRIPTIONS["canvas_create_note"]
+CANVAS_CREATE_NOTE_TOOL["function"]["parameters"]["properties"]["title"]["description"] = (
+    "A short label for the words."
+)
+CANVAS_CREATE_NOTE_TOOL["function"]["parameters"]["properties"]["body"]["description"] = (
+    "Exactly the words to put on the page -- for a title, the title itself -- "
+    "in the language the user wrote in, with no commentary."
+)
+
+# The text tools return words that never reach the page, and the model
+# then said it had put them there (#166). The editor runs clean, polish,
+# expand and shorten itself; journal and plain mode keep these tools.
+_WITHHELD = tools.TEXT_TOOL_NAMES | {"create_note"}
+
+
+def canvas_tools(all_tools: List[Dict[str, Any]], add_text: bool = False) -> List[Dict[str, Any]]:
+    """The journal set without the text tools, plus the page tools and the
+    one tool that writes on the page. Docs tools stay behind."""
+    kept = [t for t in journal.journal_tools(all_tools) if t["function"]["name"] not in _WITHHELD]
+    writer = ADD_TEXT_TOOL if add_text else CANVAS_CREATE_NOTE_TOOL
+    return kept + [
+        writer, EDIT_PAGE_TOOL, SET_BACKGROUND_TOOL, CLEAR_BACKGROUND_TOOL, LOOK_AT_PAGE_TOOL,
         RESTYLE_PHOTO_TOOL,
     ]
 
@@ -198,12 +282,14 @@ LOOK_PROMPT = (
 # The weak model reads a tool RESULT far more reliably than it reads
 # the system prompt -- and a look with no follow-through is exactly how
 # "tidy up" becomes a chat bubble instead of a change. The look's
-# result ends with the one imperative that matters.
+# result ends with the one imperative that matters. {writer} is the tool
+# that puts new words on the page in this mode.
 LOOK_ACTION_NUDGE = (
     "\n\n[You have now seen the page. If the user asked you to CHANGE it, "
     "apply the change now in this same turn with the matching tool: "
     "edit_page with concrete values for every element you move or resize, "
-    "restyle_photo for a photo's look, or set_background for the backdrop. "
+    "restyle_photo for a photo's look, set_background for the backdrop, "
+    "or {writer} for new words they asked you to put on the page. "
     "If they only asked how it looks, answer that.]"
 )
 
@@ -211,23 +297,46 @@ LOOK_ACTION_NUDGE = (
 # model looked at the page and then answered in prose instead of acting.
 # If the model answers ACTION_KEEP and makes no change, the loop keeps its
 # first reply, so the ACTION_KEEP answer is never shown -- it just saves a
-# rewrite.
+# rewrite. {writer} as in LOOK_ACTION_NUDGE.
 ACTION_KEEP = "KEEP"
 ACTION_NUDGE = (
     "You looked at the page but have not changed it. If the user asked "
     "you to change the page, make the change now with the matching tool "
     "-- edit_page for layout, restyle_photo for a photo's look, "
-    "set_background or clear_background for the backdrop. If they did "
+    "set_background or clear_background for the backdrop, {writer} for "
+    "new words they asked you to put on the page. If they did "
     "not ask for a change (a question about the page, or words they "
     "asked for in the chat), your reply already answered them: reply "
     "with exactly " + ACTION_KEEP + "."
 )
+
+# What the model reads back from the tool that writes. The app reads the
+# words from tool_trace and shows them on the page with its own receipt.
+WRITE_ACK = {
+    "placed": True,
+    "status": "handed to the app to put on the page; do not repeat the words in your reply",
+}
+
+
+def action_guard(add_text: bool) -> ActionGuard:
+    """The canvas guard for this mode. Writing new words on the page is a
+    change like any other, so a look followed by the mode's writing tool
+    needs no nudge."""
+    writer = _writer(add_text)
+    actions = (CANVAS_TOOL_NAMES - {"look_at_page", ADD_TEXT}) | {writer}
+    return ActionGuard(
+        look_tool="look_at_page",
+        action_tools=sorted(actions),
+        nudge=ACTION_NUDGE.format(writer=writer),
+        keep=ACTION_KEEP,
+    )
 
 
 def build_dispatcher(
     image_bytes: Optional[bytes],
     image_client: Any,
     fallback: Callable[[str, Dict[str, Any]], Any],
+    add_text: bool = False,
 ) -> Callable[[str, Dict[str, Any]], Any]:
     """Tool dispatch for one canvas turn.
 
@@ -236,10 +345,12 @@ def build_dispatcher(
     six vision calls looking at the same picture.
 
     The rest are pure handoffs: the app reads their arguments out of
-    tool_trace and executes them itself, exactly as with create_note.
+    tool_trace and executes them itself. That includes create_note, which
+    on the canvas means words on this page, not a new page.
     The server stores nothing about the user's page.
     """
     state = {"looked": False}
+    look_nudge = LOOK_ACTION_NUDGE.format(writer=_writer(add_text))
 
     def dispatch(name: str, args: Dict[str, Any]) -> Any:
         if name == "look_at_page":
@@ -251,10 +362,12 @@ def build_dispatcher(
             try:
                 return {
                     "description": image_client.describe(image_bytes, LOOK_PROMPT)
-                    + LOOK_ACTION_NUDGE
+                    + look_nudge
                 }
             except Exception:  # noqa: BLE001 -- a failed look is not a failed turn
                 return {"status": "could not look at the page"}
+        if name in (ADD_TEXT, "create_note"):
+            return dict(WRITE_ACK)
         if name in CANVAS_TOOL_NAMES:
             return {"status": "handed to the app"}
         return fallback(name, args)
