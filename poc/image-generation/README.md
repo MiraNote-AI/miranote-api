@@ -27,6 +27,8 @@ Three things to know:
 - **It needs `DASHSCOPE_API_KEY`** (see `.env.example`). This is the same key
   `poc/voice-to-text` uses for transcript correction -- one account covers both.
   Without it `/generate` answers 502 naming the variable; nothing else breaks.
+  `DASHSCOPE_BASE_URL` (optional, default `https://dashscope.aliyuncs.com/api/v1`)
+  sets the endpoint; it must end in `/api/v1`.
 - **Vertex is still mandatory.** `/describe`, `/stylize`, `/border` and the bbox
   detector inside a prompted `/cutout` all still call Gemini, so ADC and
   `PROJECT_ID` are as required as before. This was not a de-Google-ing.
