@@ -87,8 +87,8 @@ class Snapshot:
 
     @property
     def app_account_token(self) -> Optional[uuid.UUID]:
-        token = self.transaction.appAccountToken
-        return uuid.UUID(token) if token else None
+        # A UUID since 4.0; a malformed one now fails verification.
+        return self.transaction.appAccountToken
 
     @property
     def signed_date(self) -> dt.datetime:
@@ -197,7 +197,7 @@ class AppStore:
 
     async def snapshot(self, signed_transaction: str, signed_renewal_info: str) -> Snapshot:
         verifier = self._verifier(_claimed_environment(signed_transaction))
-        tx = await self._verify(verifier.verify_and_decode_signed_transaction, signed_transaction)
+        tx = await self._verify(verifier.verify_and_decode_transaction, signed_transaction)
         # The renewal verifier checks the environment matches the transaction's.
         renewal = await self._verify(verifier.verify_and_decode_renewal_info, signed_renewal_info)
         if tx.rawType != AUTO_RENEWABLE:
@@ -223,7 +223,7 @@ class AppStore:
             else:
                 # Every notification about a subscription carries both;
                 # verify the transaction anyway before storing it.
-                await self._verify(verifier.verify_and_decode_signed_transaction, data.signedTransactionInfo)
+                await self._verify(verifier.verify_and_decode_transaction, data.signedTransactionInfo)
         return Notification(
             uuid=decoded.notificationUUID,
             type=decoded.rawNotificationType,
@@ -244,7 +244,7 @@ class AppStore:
             return
         try:
             await client.set_app_account_token(
-                original_transaction_id, UpdateAppAccountTokenRequest(appAccountToken=str(user_id))
+                original_transaction_id, UpdateAppAccountTokenRequest(appAccountToken=user_id)
             )
         except Exception as exc:  # noqa: BLE001 -- logged; support can repeat it
             log.warning(
