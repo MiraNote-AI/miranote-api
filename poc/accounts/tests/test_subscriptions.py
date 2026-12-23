@@ -40,7 +40,7 @@ class FakeServerApi:
         self.statuses = {}
 
     async def set_app_account_token(self, otid, request):
-        self.tokens.append((otid, request.appAccountToken))
+        self.tokens.append((otid, str(request.appAccountToken)))
 
     async def get_all_subscription_statuses(self, otid):
         status = self.statuses[otid]
